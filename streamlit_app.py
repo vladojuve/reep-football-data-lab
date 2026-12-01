@@ -444,6 +444,40 @@ elif page == "Player Explorer":
                 "Select player profile",
                 players["reep_id"].tolist()
             )
+            
+            st.markdown("---")
+            st.subheader("Player Identity Profile")
+
+            player_info = con.execute("""
+                SELECT *
+                FROM reep.main.entities
+                WHERE reep_id = ?
+            """, [selected_player]).fetchdf()
+
+            st.markdown("### Player Information")
+            st.dataframe(
+                player_info,
+                use_container_width=True,
+                hide_index=True
+            )
+
+            links = con.execute("""
+                SELECT *
+                FROM reep.main.bridges
+                WHERE reep_id = ?
+            """, [selected_player]).fetchdf()
+
+            st.markdown("### Provider Connections")
+
+            if not links.empty:
+                st.dataframe(
+                    links,
+                    use_container_width=True,
+                    hide_index=True
+                )
+            else:
+                st.info("No provider connections found.")
+
 
 
 # ==========================================

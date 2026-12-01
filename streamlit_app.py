@@ -403,6 +403,8 @@ elif page == "Entity Explorer":
     )
 
 
+
+
 # ==========================================
 # PLAYER EXPLORER
 # ==========================================
@@ -410,6 +412,7 @@ elif page == "Entity Explorer":
 elif page == "Player Explorer":
 
     st.header("Player Explorer")
+    st.caption("Search and explore player identity across data providers.")
 
     search = st.text_input(
         "Search player",
@@ -417,7 +420,6 @@ elif page == "Player Explorer":
     )
 
     if search:
-
         players = con.execute("""
             SELECT
                 reep_id,
@@ -427,26 +429,30 @@ elif page == "Player Explorer":
             FROM reep.main.entities
             WHERE entity_type = 'player'
               AND canonical_name ILIKE ?
+            ORDER BY canonical_name
             LIMIT 100
         """, [f"%{search}%"]).fetchdf()
 
         st.subheader("Search Results")
 
-        st.dataframe(
-            players,
-            use_container_width=True,
-            hide_index=True
-        )
+        if not players.empty:
 
-        if len(players) > 0:
+            st.dataframe(
+                players,
+                use_container_width=True,
+                hide_index=True
+            )
+
+            player_names = {
+                row["reep_id"]: row["canonical_name"]
+                for _, row in players.iterrows()
+            }
 
             selected_player = st.selectbox(
                 "Select player profile",
-                players["reep_id"].tolist()
+                players["reep_id"].tolist(),
+                format_func=lambda x: player_names.get(x, x)
             )
-            
-            st.markdown("---")
-            st.subheader("Player Identity Profile")
 
             player_info = con.execute("""
                 SELECT *
@@ -454,30 +460,118 @@ elif page == "Player Explorer":
                 WHERE reep_id = ?
             """, [selected_player]).fetchdf()
 
-            st.markdown("### Player Information")
-            st.dataframe(
-                player_info,
-                use_container_width=True,
-                hide_index=True
-            )
-
             links = con.execute("""
                 SELECT *
                 FROM reep.main.bridges
                 WHERE reep_id = ?
             """, [selected_player]).fetchdf()
 
-            st.markdown("### Provider Connections")
+            st.divider()
+            st.header("Player Identity Profile")
 
-            if not links.empty:
+            if not player_info.empty:
+                info = player_info.iloc[0]
+
+                st.title(str(info.get("canonical_name", "Unknown player")))
+
+                st.code(str(selected_player), language=None)
+
+                m1, m2, m3 = st.columns(3)
+
+                m1.metric("Provider connections", f"{len(links):,}")
+
+                if "provider" in links.columns:
+                    provider_count = links["provider"].nunique()
+                else:
+                    provider_count = 0
+
+                m2.metric("Unique providers", f"{provider_count:,}")
+
+                if "external_id" in links.columns:
+                    id_count = links["external_id"].nunique()
+                else:
+                    id_count = 0
+
+                m3.metric("External IDs", f"{id_count:,}")
+
+                st.subheader("Player Information")
+
                 st.dataframe(
-                    links,
+                    player_info,
                     use_container_width=True,
                     hide_index=True
                 )
-            else:
-                st.info("No provider connections found.")
 
+            st.divider()
+            st.subheader("Provider Connections")
+
+            if not links.empty:
+
+                preferred_columns = [
+                    "provider",
+                    "external_id",
+                    "namespace"
+                ]
+
+                display_columns = [
+                    col for col in preferred_columns
+                    if col in links.columns
+                ]
+
+                if display_columns:
+                    st.dataframe(
+                        links[display_columns],
+                        use_container_width=True,
+                        hide_index=True
+                    )
+                else:
+                    st.dataframe(
+                        links,
+                        use_container_width=True,
+                        hide_index=True
+                    )
+
+                if "provider" in links.columns:
+
+                    provider_summary = (
+                        links.groupby("provider")
+                        .size()
+                        .reset_index(name="connections")
+                        .sort_values("connections", ascending=True)
+                    )
+
+                    st.subheader("Provider Distribution")
+
+                    fig = px.bar(
+                        provider_summary,
+                        x="connections",
+                        y="provider",
+                        orientation="h",
+                        color="connections",
+                        template="plotly_dark",
+                        color_continuous_scale="Blues",
+                        text="connections"
+                    )
+
+                    fig.update_layout(
+                        paper_bgcolor="#0b1120",
+                        plot_bgcolor="#0b1120",
+                        font_color="#e8edf5",
+                        xaxis_title="Number of connections",
+                        yaxis_title="Provider",
+                        showlegend=False
+                    )
+
+                    st.plotly_chart(
+                        fig,
+                        use_container_width=True
+                    )
+
+            else:
+                st.info("No provider connections found for this player.")
+
+        else:
+            st.warning("No players found. Try another name.")
 
 
 # ==========================================

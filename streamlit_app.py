@@ -1,889 +1,426 @@
+
 import os
 import urllib.request
-from urllib.parse import quote_plus
-
-import streamlit as st
-import pandas as pd
-import plotly.express as px
 import duckdb
+import pandas as pd
+import streamlit as st
+import plotly.express as px
 
-# ==========================================
-# PAGE CONFIG
-# ==========================================
 st.set_page_config(
     page_title="Reep Football Data Lab",
     page_icon="⚽",
-    layout="wide",
-    initial_sidebar_state="expanded",
+    layout="wide"
 )
 
-# ==========================================
-# DESIGN
-# ==========================================
+DB_PATH = "/tmp/reep-register.duckdb"
+DB_URL = "https://github.com/vladojuve/reep-football-data-lab/releases/download/v1.0/reep-register.duckdb"
+
 st.markdown("""
 <style>
-.stApp { background: #0b1120; color: #e8edf5; }
-[data-testid="stSidebar"] { background: #111827; border-right: 1px solid #263244; }
-h1, h2, h3 { color: #f8fafc !important; }
-div[data-testid="stMetric"] { background: #111827; border: 1px solid #263244; padding: 15px; border-radius: 12px; }
+.stApp { background-color: #08111f; color: #e8edf5; }
+[data-testid="stSidebar"] { background-color: #101b2c; }
+h1,h2,h3 { color: #e8edf5 !important; }
+[data-testid="stMetric"] {
+    background: #132238;
+    padding: 18px;
+    border-radius: 12px;
+    border: 1px solid #263b56;
+}
 </style>
 """, unsafe_allow_html=True)
 
-# ==========================================
-# DATABASE DOWNLOAD
-# ==========================================
-DB_URL = (
-    "https://github.com/vladojuve/"
-    "reep-football-data-lab/releases/download/"
-    "v1.0/reep-register.duckdb"
-)
-DB_PATH = "/tmp/reep-register.duckdb"
-
-
-def download_database():
-    expected_size = 300_000_000
-
-    if os.path.exists(DB_PATH) and os.path.getsize(DB_PATH) > expected_size:
-        return True
-
-    st.info("First launch: downloading the Reep database. This may take several minutes.")
-    temporary_path = DB_PATH + ".download"
-
-    try:
-        request = urllib.request.Request(
-            DB_URL,
-            headers={"User-Agent": "Reep-Football-Data-Lab"},
-        )
-
-        with urllib.request.urlopen(request, timeout=300) as response:
-            total = int(response.headers.get("Content-Length", 0))
-            downloaded = 0
-            progress = st.progress(0)
-            status = st.empty()
-
-            with open(temporary_path, "wb") as file:
-                while True:
-                    chunk = response.read(1024 * 1024)
-
-                    if not chunk:
-                        break
-
-                    file.write(chunk)
-                    downloaded += len(chunk)
-
-                    if total > 0:
-                        progress.progress(min(downloaded / total, 1.0))
-
-                    status.text(
-                        f"Downloaded {downloaded / 1024 / 1024:.1f} MB"
-                    )
-
-        os.replace(temporary_path, DB_PATH)
-        status.success("Database downloaded successfully!")
-        return True
-
-    except Exception as error:
-        if os.path.exists(temporary_path):
-            os.remove(temporary_path)
-
-        st.error(f"Database download failed: {error}")
-        return False
-
-
-# ==========================================
-# DATABASE CONNECTION / HELPERS
-# ==========================================
 @st.cache_resource
-def connect_database(path):
-    connection = duckdb.connect(database=":memory:")
-    connection.execute(f"ATTACH '{path}' AS reep (READ_ONLY)")
-    return connection
-
-
-def get_columns(connection, table):
-    try:
-        result = connection.execute(
-            f"DESCRIBE reep.main.{table}"
-        ).fetchall()
-
-        return [row[0] for row in result]
-
-    except Exception:
-        return []
-
-
-def table_exists(connection, table):
-    try:
-        connection.execute(
-            f"SELECT * FROM reep.main.{table} LIMIT 1"
-        )
-        return True
-
-    except Exception:
-        return False
-
-
-# ==========================================
-# START APPLICATION
-# ==========================================
-st.sidebar.title("⚽ Reep Football Data Lab")
-st.sidebar.caption("Football Data Intelligence Platform")
-st.sidebar.divider()
-
-if not download_database():
-    st.stop()
+def load_database():
+    if not os.path.exists(DB_PATH):
+        with st.spinner("Downloading Reep Register database..."):
+            urllib.request.urlretrieve(DB_URL, DB_PATH)
+    return duckdb.connect(DB_PATH, read_only=True)
 
 try:
-    con = connect_database(DB_PATH)
-
-    entity_columns = get_columns(con, "entities")
-    bridge_columns = get_columns(con, "bridges")
-    alias_columns = get_columns(con, "provider_aliases")
-
-except Exception as error:
-    st.error(f"Database connection error: {error}")
+    con = load_database()
+except Exception as e:
+    st.error(f"Database loading error: {e}")
     st.stop()
 
+def get_tables():
+    return con.execute("SHOW TABLES").df()["name"].tolist()
 
-# ==========================================
-# DATABASE COUNTS
-# ==========================================
-entity_count = con.execute(
-    "SELECT COUNT(*) FROM reep.main.entities"
-).fetchone()[0]
+def get_columns(table):
+    return con.execute(f"DESCRIBE {table}").df()["column_name"].tolist()
 
-bridge_count = con.execute(
-    "SELECT COUNT(*) FROM reep.main.bridges"
-).fetchone()[0]
+def table_exists(table):
+    return table in get_tables()
 
-alias_count = 0
+def safe_df(query, params=None):
+    try:
+        return con.execute(query, params or []).df()
+    except Exception:
+        return pd.DataFrame()
 
-if table_exists(con, "provider_aliases"):
-    alias_count = con.execute(
-        "SELECT COUNT(*) FROM reep.main.provider_aliases"
-    ).fetchone()[0]
+tables = get_tables()
 
-entity_types = con.execute("""
-    SELECT entity_type, COUNT(*) AS records
-    FROM reep.main.entities
-    GROUP BY entity_type
-    ORDER BY records DESC
-""").fetchdf()
+# SIDEBAR
+st.sidebar.title("⚽ Reep Data Lab")
+st.sidebar.caption("Football Identity & Data Explorer")
 
-
-# ==========================================
-# NAVIGATION
-# ==========================================
 page = st.sidebar.radio(
-    "NAVIGATION",
+    "Navigation",
     [
-        "Overview",
-        "Provider Coverage",
-        "Entity Explorer",
+        "Dashboard",
+        "Global Search",
         "Player Explorer",
-        "Database Structure",
-    ],
+        "Provider Coverage",
+        "Database Explorer"
+    ]
 )
 
 st.sidebar.divider()
-st.sidebar.success("LIVE DATABASE CONNECTED")
-st.sidebar.caption("Source: Reep Register v1.0")
+st.sidebar.caption("Reep Register Database")
+st.sidebar.caption("Identity linking & provider mapping")
 
+# DASHBOARD
+if page == "Dashboard":
+    st.title("⚽ Reep Football Data Lab")
+    st.caption("Explore football identities, providers and database connections.")
 
-# ==========================================
-# HEADER
-# ==========================================
-st.title("⚽ Reep Football Data Lab")
+    st.success("Database connected successfully")
 
-st.markdown(
-    "Football data intelligence | Identity mapping | Provider coverage"
-)
+    if table_exists("entities"):
+        entities = safe_df("SELECT * FROM entities")
+        entity_count = len(entities)
 
-st.divider()
+        if "entity_type" in entities.columns:
+            entity_types = entities["entity_type"].value_counts()
+        else:
+            entity_types = pd.Series(dtype=int)
 
+        if "canonical_name" in entities.columns:
+            named_entities = entities["canonical_name"].notna().sum()
+        else:
+            named_entities = entity_count
+    else:
+        entity_count = 0
+        entity_types = pd.Series(dtype=int)
+        named_entities = 0
 
-# ==========================================
-# OVERVIEW
-# ==========================================
-if page == "Overview":
+    if table_exists("bridges"):
+        bridges = safe_df("SELECT * FROM bridges")
+        bridge_count = len(bridges)
+        if "provider" in bridges.columns:
+            provider_count = bridges["provider"].nunique()
+        else:
+            provider_count = 0
+    else:
+        bridge_count = 0
+        provider_count = 0
 
-    st.header("Dashboard Overview")
-
-    c1, c2, c3 = st.columns(3)
-
+    c1, c2, c3, c4 = st.columns(4)
     c1.metric("Entities", f"{entity_count:,}")
     c2.metric("Provider Connections", f"{bridge_count:,}")
-    c3.metric("Provider Aliases", f"{alias_count:,}")
+    c3.metric("Providers", f"{provider_count:,}")
+    c4.metric("Named Entities", f"{named_entities:,}")
 
-    st.divider()
+    st.subheader("Entity Distribution")
 
-    left, right = st.columns(2)
-
-    with left:
-
-        st.subheader("Entity Distribution")
+    if not entity_types.empty:
+        chart_df = entity_types.reset_index()
+        chart_df.columns = ["Entity Type", "Count"]
 
         fig = px.bar(
-            entity_types,
-            x="entity_type",
-            y="records",
-            color="records",
+            chart_df,
+            x="Entity Type",
+            y="Count",
+            color="Entity Type",
             template="plotly_dark",
-            color_continuous_scale="Blues",
+            title="Entities by Type"
         )
+        st.plotly_chart(fig, use_container_width=True)
 
-        fig.update_layout(
-            paper_bgcolor="#0b1120",
-            plot_bgcolor="#0b1120",
-            font_color="#e8edf5",
-            xaxis_title="Entity Type",
-            yaxis_title="Records",
-        )
+    st.subheader("Database Tables")
 
-        st.plotly_chart(
-            fig,
-            use_container_width=True
-        )
+    table_info = []
+    for t in tables:
+        try:
+            count = con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            table_info.append({"Table": t, "Rows": count})
+        except Exception:
+            pass
 
-    with right:
-
-        st.subheader("Entity Type Breakdown")
-
-        fig = px.pie(
-            entity_types,
-            names="entity_type",
-            values="records",
-            hole=0.55,
-            template="plotly_dark",
-        )
-
-        fig.update_layout(
-            paper_bgcolor="#0b1120",
-            font_color="#e8edf5",
-        )
-
-        st.plotly_chart(
-            fig,
-            use_container_width=True
-        )
-
-    st.subheader("Entity Records")
-
-    st.dataframe(
-        entity_types,
-        use_container_width=True,
-        hide_index=True,
-    )
-
-
-# ==========================================
-# PROVIDER COVERAGE
-# ==========================================
-elif page == "Provider Coverage":
-
-    st.header("Provider Coverage Analysis")
-
-    if "provider" not in bridge_columns:
-
-        st.warning(
-            "The provider column was not found in the bridges table."
-        )
-
-    else:
-
-        select_parts = [
-            "provider",
-            "COUNT(*) AS connections",
-        ]
-
-        if "external_id" in bridge_columns:
-            select_parts.append(
-                "COUNT(DISTINCT external_id) AS unique_external_ids"
-            )
-
-        if "entity_type" in bridge_columns:
-            select_parts.append("entity_type")
-
-        provider_sql = (
-            "SELECT "
-            + ", ".join(select_parts)
-            + " FROM reep.main.bridges GROUP BY provider"
-        )
-
-        if "entity_type" in bridge_columns:
-            provider_sql += ", entity_type"
-
-        provider_sql += " ORDER BY connections DESC"
-
-        coverage = con.execute(
-            provider_sql
-        ).fetchdf()
-
-        st.subheader("Provider Connections")
-
-        if "entity_type" in coverage.columns:
-
-            fig = px.bar(
-                coverage,
-                x="provider",
-                y="connections",
-                color="entity_type",
-                barmode="group",
-                template="plotly_dark",
-            )
-
-        else:
-
-            fig = px.bar(
-                coverage,
-                x="provider",
-                y="connections",
-                template="plotly_dark",
-            )
-
-        fig.update_layout(
-            paper_bgcolor="#0b1120",
-            plot_bgcolor="#0b1120",
-            font_color="#e8edf5",
-        )
-
-        st.plotly_chart(
-            fig,
-            use_container_width=True
-        )
-
-        st.subheader("Provider Data Table")
-
+    if table_info:
         st.dataframe(
-            coverage,
+            pd.DataFrame(table_info),
             use_container_width=True,
-            hide_index=True,
+            hide_index=True
         )
 
-        st.download_button(
-            "Download Provider Coverage CSV",
-            data=coverage.to_csv(
-                index=False
-            ).encode("utf-8"),
-            file_name="provider_coverage.csv",
-            mime="text/csv",
-        )
+# GLOBAL SEARCH
+elif page == "Global Search":
+    st.title("🔎 Global Search")
+    st.caption("Search names, IDs and records across the database.")
 
+    search = st.text_input("Search player, team, ID or name")
 
-# ==========================================
-# ENTITY EXPLORER
-# ==========================================
-elif page == "Entity Explorer":
-
-    st.header("Entity Explorer")
-
-    entity_type_list = (
-        entity_types["entity_type"].tolist()
-    )
-
-    selected_type = st.selectbox(
-        "Select entity type",
-        entity_type_list,
-    )
-
-    limit = st.selectbox(
-        "Number of results",
-        [50, 100, 250, 500, 1000],
-    )
-
-    results = con.execute(
-        """
-        SELECT *
-        FROM reep.main.entities
-        WHERE entity_type = ?
-        LIMIT ?
-        """,
-        [selected_type, limit],
-    ).fetchdf()
-
-    st.write(
-        f"Showing {len(results):,} records for: {selected_type}"
-    )
-
-    st.dataframe(
-        results,
-        use_container_width=True,
-        hide_index=True,
-    )
-
-    st.download_button(
-        "Download Entity Data CSV",
-        data=results.to_csv(
-            index=False
-        ).encode("utf-8"),
-        file_name=f"{selected_type}_entities.csv",
-        mime="text/csv",
-    )
-
-
-# ==========================================
-# PLAYER EXPLORER
-# ==========================================
-elif page == "Player Explorer":
-
-    st.header("Player Explorer")
-
-    st.caption(
-        "Search and explore player identities across data providers."
-    )
-
-    search = st.text_input(
-        "Search player",
-        placeholder="Enter player name...",
-    )
+    limit = st.slider("Maximum results", 10, 200, 50)
 
     if search:
+        results = []
 
-        players = con.execute(
-            """
-            SELECT reep_id, canonical_name
-            FROM reep.main.entities
-            WHERE entity_type = 'player'
-              AND canonical_name ILIKE ?
-            ORDER BY canonical_name
-            LIMIT 100
-            """,
-            [f"%{search}%"],
-        ).fetchdf()
+        for table in tables:
+            try:
+                cols = get_columns(table)
+                text_cols = cols
 
-        st.subheader("Search Results")
+                if not text_cols:
+                    continue
 
-        if not players.empty:
+                conditions = []
+                params = []
 
-            st.dataframe(
-                players,
-                use_container_width=True,
-                hide_index=True,
-            )
+                for col in text_cols:
+                    conditions.append(f"CAST({col} AS VARCHAR) ILIKE ?")
+                    params.append(f"%{search}%")
 
-            player_names = {
-                row["reep_id"]: row["canonical_name"]
-                for _, row in players.iterrows()
-            }
+                query = f"""
+                    SELECT *
+                    FROM {table}
+                    WHERE {" OR ".join(conditions)}
+                    LIMIT {limit}
+                """
 
-            selected_player = st.selectbox(
+                df = safe_df(query, params)
+
+                if not df.empty:
+                    results.append((table, df))
+
+            except Exception:
+                continue
+
+        if results:
+            st.success(f"Found results in {len(results)} tables")
+
+            for table, df in results:
+                with st.expander(f"{table} — {len(df)} results", expanded=True):
+                    st.dataframe(df, use_container_width=True)
+                    st.download_button(
+                        f"Download {table} CSV",
+                        df.to_csv(index=False),
+                        file_name=f"{table}_search.csv",
+                        mime="text/csv"
+                    )
+        else:
+            st.warning("No results found.")
+
+# PLAYER EXPLORER
+elif page == "Player Explorer":
+    st.title("👤 Player Explorer")
+    st.caption("Search player identities and inspect their provider connections.")
+
+    if not table_exists("entities"):
+        st.error("Entities table was not found.")
+        st.stop()
+
+    entities = safe_df("SELECT * FROM entities")
+
+    if "entity_type" not in entities.columns:
+        st.error("The entity_type column was not found.")
+        st.stop()
+
+    players = entities[entities["entity_type"].astype(str).str.lower() == "player"]
+
+    search = st.text_input("Search player", placeholder="Enter player name...")
+
+    if search:
+        if "canonical_name" in players.columns:
+            players = players[
+                players["canonical_name"].astype(str).str.contains(
+                    search, case=False, na=False
+                )
+            ]
+
+        st.write(f"Found {len(players)} players")
+
+    if not players.empty:
+        display_cols = [
+            c for c in ["reeep_id", "reep_id", "canonical_name", "entity_type"]
+            if c in players.columns
+        ]
+
+        if not display_cols:
+            display_cols = players.columns.tolist()
+
+        st.dataframe(
+            players[display_cols],
+            use_container_width=True,
+            hide_index=True
+        )
+
+        if "reeep_id" in players.columns:
+            id_col = "reeep_id"
+        else:
+            id_col = "reep_id"
+
+        if id_col in players.columns:
+            selected_id = st.selectbox(
                 "Select player",
-                players["reep_id"].tolist(),
-                format_func=lambda x: player_names.get(x, x),
+                players[id_col].tolist(),
+                format_func=lambda x: (
+                    players.loc[players[id_col] == x, "canonical_name"].iloc[0]
+                    if "canonical_name" in players.columns
+                    else str(x)
+                )
             )
 
-            player_info = con.execute(
-                """
-                SELECT *
-                FROM reep.main.entities
-                WHERE reep_id = ?
-                """,
-                [selected_player],
-            ).fetchdf()
+            selected = safe_df(
+                "SELECT * FROM entities WHERE reep_id = ?",
+                [selected_id]
+            )
 
-            links = con.execute(
-                """
-                SELECT *
-                FROM reep.main.bridges
-                WHERE reep_id = ?
-                """,
-                [selected_player],
-            ).fetchdf()
+            st.subheader("Player Identity")
+            st.dataframe(selected, use_container_width=True)
 
-            # PLAYER PROFILE
-            st.divider()
-            st.header("Player Identity Profile")
+            if table_exists("bridges"):
+                bridge_cols = get_columns("bridges")
 
-            if not player_info.empty:
+                if "reeep_id" in bridge_cols:
+                    bridge_id = "reeep_id"
+                else:
+                    bridge_id = "reep_id"
 
-                info = player_info.iloc[0]
-
-                player_name = str(
-                    info.get(
-                        "canonical_name",
-                        "Unknown player"
-                    )
-                )
-
-                st.title(player_name)
-                st.code(str(selected_player), language=None)
-
-                m1, m2, m3 = st.columns(3)
-
-                m1.metric(
-                    "Provider Connections",
-                    f"{len(links):,}",
-                )
-
-                provider_count = (
-                    links["provider"].nunique()
-                    if "provider" in links.columns
-                    else 0
-                )
-
-                m2.metric(
-                    "Unique Providers",
-                    f"{provider_count:,}",
-                )
-
-                id_count = (
-                    links["external_id"].nunique()
-                    if "external_id" in links.columns
-                    else 0
-                )
-
-                m3.metric(
-                    "External IDs",
-                    f"{id_count:,}",
-                )
-
-                st.subheader("Player Information")
-
-                st.dataframe(
-                    player_info,
-                    use_container_width=True,
-                    hide_index=True,
-                )
-
-                            # ==========================================
-                # PROVIDER CONNECTIONS
-                # ==========================================
-
-                st.divider()
-                st.subheader("Provider Connections")
-
-                if not links.empty:
-
-                    preferred_columns = [
-                        "provider",
-                        "external_id",
-                        "namespace"
-                    ]
-
-                    display_columns = [
-                        col for col in preferred_columns
-                        if col in links.columns
-                    ]
-
-                    player_name = str(
-                        player_info.iloc[0].get(
-                            "canonical_name",
-                            "Unknown player"
-                        )
+                if bridge_id in bridge_cols:
+                    connections = safe_df(
+                        f"SELECT * FROM bridges WHERE {bridge_id} = ?",
+                        [selected_id]
                     )
 
-                    def provider_url(row):
+                    st.subheader("Provider Connections")
+                    st.metric("Connections", len(connections))
 
-                        provider = str(
-                            row.get("provider", "")
-                        ).lower().strip()
-
-                        external_id = str(
-                            row.get("external_id", "")
-                        ).strip()
-
-                        # TRANSFERMARKT
-                        if (
-                            provider == "transfermarkt"
-                            and external_id.isdigit()
-                        ):
-                            return (
-                                "https://www.transfermarkt.com/"
-                                f"-/profil/spieler/{external_id}"
-                            )
-
-                        # WHOSCORED
-                        if (
-                            provider == "whoscored"
-                            and external_id.isdigit()
-                        ):
-                            return (
-                                "https://www.whoscored.com/Players/"
-                                f"{external_id}/Show"
-                            )
-
-                        # FOTMOB
-                        if (
-                            provider == "fotmob"
-                            and external_id.isdigit()
-                        ):
-                            query = quote_plus(
-                                f"{player_name} FotMob {external_id}"
-                            )
-
-                            return (
-                                "https://www.google.com/search?q="
-                                f"{query}"
-                            )
-
-                        # SOFASCORE
-                        if provider == "sofascore":
-                            query = quote_plus(
-                                f"{player_name} site:sofascore.com/player "
-                                f"{external_id}"
-                            )
-
-                            return (
-                                "https://www.google.com/search?q="
-                                f"{query}"
-                            )
-
-                        # BESoccer
-                        if provider in [
-                            "besoccer",
-                            "besoccer"
-                        ]:
-                            query = quote_plus(
-                                f"{player_name} site:besoccer.com/player "
-                                f"{external_id}"
-                            )
-
-                            return (
-                                "https://www.google.com/search?q="
-                                f"{query}"
-                            )
-
-                        # WYSCOUT
-                        if provider == "wyscout":
-                            query = quote_plus(
-                                f"{player_name} Wyscout {external_id}"
-                            )
-
-                            return (
-                                "https://www.google.com/search?q="
-                                f"{query}"
-                            )
-
-                        # SPORTMONKS
-                        if provider == "sportmonks":
-                            query = quote_plus(
-                                f"{player_name} Sportmonks {external_id}"
-                            )
-
-                            return (
-                                "https://www.google.com/search?q="
-                                f"{query}"
-                            )
-
-                        # CAPOLOGY
-                        if provider == "capology":
-                            query = quote_plus(
-                                f"{player_name} Capology {external_id}"
-                            )
-
-                            return (
-                                "https://www.google.com/search?q="
-                                f"{query}"
-                            )
-
-                        # DRIBLAB
-                        if provider in [
-                            "driblab",
-                            "driblab"
-                        ]:
-                            query = quote_plus(
-                                f"{player_name} Driblab {external_id}"
-                            )
-
-                            return (
-                                "https://www.google.com/search?q="
-                                f"{query}"
-                            )
-
-                        # IMPACT
-                        if provider == "impact":
-                            query = quote_plus(
-                                f"{player_name} Impact football "
-                                f"{external_id}"
-                            )
-
-                            return (
-                                "https://www.google.com/search?q="
-                                f"{query}"
-                            )
-
-                        # GENERAL FALLBACK
-                        query = quote_plus(
-                            f"{player_name} {provider} {external_id}"
-                        )
-
-                        return (
-                            "https://www.google.com/search?q="
-                            f"{query}"
-                        )
-
-                    if display_columns:
-
-                        display_data = (
-                            links[display_columns].copy()
-                        )
-
-                        display_data["Open profile"] = (
-                            links.apply(
-                                provider_url,
-                                axis=1
-                            )
-                        )
-
+                    if not connections.empty:
                         st.dataframe(
-                            display_data,
-                            use_container_width=True,
-                            hide_index=True,
-                            column_config={
-                                "Open profile": (
-                                    st.column_config.LinkColumn(
-                                        "Open profile",
-                                        display_text="Open"
-                                    )
-                                )
-                            }
-                        )
-
-                        # CSV DOWNLOAD
-                        st.download_button(
-                            label="Download Provider Connections CSV",
-                            data=links.to_csv(
-                                index=False
-                            ).encode("utf-8"),
-                            file_name=(
-                                f"player_{selected_player}_providers.csv"
-                            ),
-                            mime="text/csv"
-                        )
-
-                    else:
-
-                        st.dataframe(
-                            links,
+                            connections,
                             use_container_width=True,
                             hide_index=True
                         )
 
-                    # PROVIDER DISTRIBUTION
-                    if "provider" in links.columns:
-
-                        provider_summary = (
-                            links.groupby("provider")
-                            .size()
-                            .reset_index(
-                                name="connections"
-                            )
-                            .sort_values(
-                                "connections",
-                                ascending=True
-                            )
+                        st.download_button(
+                            "Download provider connections CSV",
+                            connections.to_csv(index=False),
+                            file_name="player_provider_connections.csv",
+                            mime="text/csv"
                         )
 
-                        st.subheader(
-                            "Provider Distribution"
-                        )
+# PROVIDER COVERAGE
+elif page == "Provider Coverage":
+    st.title("🌐 Provider Coverage")
+    st.caption("Analyze the distribution of external data providers.")
 
-                        fig = px.bar(
-                            provider_summary,
-                            x="connections",
-                            y="provider",
-                            orientation="h",
-                            color="connections",
-                            template="plotly_dark",
-                            color_continuous_scale="Blues",
-                            text="connections"
-                        )
+    if table_exists("bridges"):
+        bridges = safe_df("SELECT * FROM bridges")
 
-                        fig.update_layout(
-                            paper_bgcolor="#0b1120",
-                            plot_bgcolor="#0b1120",
-                            font_color="#e8edf5",
-                            xaxis_title="Number of Connections",
-                            yaxis_title="Provider",
-                            showlegend=False
-                        )
+        st.metric("Total Connections", f"{len(bridges):,}")
 
-                        st.plotly_chart(
-                            fig,
-                            use_container_width=True
-                        )
+        if "provider" in bridges.columns:
+            summary = (
+                bridges.groupby("provider")
+                .size()
+                .reset_index(name="Connections")
+                .sort_values("Connections", ascending=False)
+            )
 
-                else:
+            st.dataframe(summary, use_container_width=True, hide_index=True)
 
-                    st.info(
-                        "No provider connections found "
-                        "for this player."
-                    )
+            fig = px.bar(
+                summary,
+                x="Connections",
+                y="provider",
+                orientation="h",
+                color="Connections",
+                template="plotly_dark",
+                title="Provider Connections"
+            )
 
-            else:
+            st.plotly_chart(fig, use_container_width=True)
 
-                st.warning(
-                    "No players found. Try another name."
-                )
-                        
-# ===============================
-# DATABASE STRUCTURE
-# ==========================================
-elif page == "Database Structure":
+            st.subheader("Provider Filter")
+            selected_provider = st.selectbox(
+                "Select provider",
+                summary["provider"].tolist()
+            )
 
-    st.header("Database Structure")
+            filtered = bridges[
+                bridges["provider"] == selected_provider
+            ]
 
-    tables = [
-        "entities",
-        "bridges",
-        "provider_aliases",
-        "overlay_aliases",
-        "overlay_links",
-        "redirects",
-        "release_metadata",
-    ]
+            st.dataframe(filtered, use_container_width=True)
 
-    available_tables = [
-        table
-        for table in tables
-        if table_exists(con, table)
-    ]
+            st.download_button(
+                "Download provider CSV",
+                filtered.to_csv(index=False),
+                file_name=f"{selected_provider}_connections.csv",
+                mime="text/csv"
+            )
+        else:
+            st.warning("Provider column was not found in bridges table.")
+    else:
+        st.error("Bridges table was not found.")
 
-    selected_table = st.selectbox(
-        "Select table",
-        available_tables,
-    )
+# DATABASE EXPLORER
+elif page == "Database Explorer":
+    st.title("🗄️ Database Explorer")
+    st.caption("Explore the structure and contents of the database.")
 
-    columns = get_columns(
-        con,
-        selected_table,
-    )
+    st.subheader("Available Tables")
 
-    st.subheader(
-        f"{selected_table} — Columns"
-    )
+    table_info = []
+
+    for table in tables:
+        try:
+            count = con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            table_info.append({
+                "Table": table,
+                "Rows": count
+            })
+        except Exception:
+            table_info.append({
+                "Table": table,
+                "Rows": "Unknown"
+            })
 
     st.dataframe(
-        pd.DataFrame({
-            "Column": columns
-        }),
+        pd.DataFrame(table_info),
         use_container_width=True,
-        hide_index=True,
+        hide_index=True
     )
 
-    preview = con.execute(
-        f"""
-        SELECT *
-        FROM reep.main.{selected_table}
-        LIMIT 20
-        """
-    ).fetchdf()
+    selected_table = st.selectbox("Select table", tables)
 
-    st.subheader("Table Preview")
+    if selected_table:
+        st.subheader(f"Structure: {selected_table}")
 
-    st.dataframe(
-        preview,
-        use_container_width=True,
-        hide_index=True,
-    )
+        columns = get_columns(selected_table)
 
+        st.dataframe(
+            pd.DataFrame({"Column": columns}),
+            use_container_width=True,
+            hide_index=True
+        )
 
-# ==========================================
-# FOOTER
-# ==========================================
+        st.subheader("Table Preview")
+
+        limit = st.slider("Preview rows", 10, 500, 50)
+
+        preview = safe_df(
+            f"SELECT * FROM {selected_table} LIMIT {limit}"
+        )
+
+        st.dataframe(preview, use_container_width=True)
+
+        st.download_button(
+            f"Download {selected_table} CSV",
+            preview.to_csv(index=False),
+            file_name=f"{selected_table}_preview.csv",
+            mime="text/csv"
+        )
+
 st.divider()
-
-st.caption(
-    "Reep Football Data Lab | "
-    "Connected to Reep Register Database v1.0"
-)
+st.caption("Reep Football Data Lab • Powered by Reep Register")

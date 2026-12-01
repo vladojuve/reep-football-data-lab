@@ -524,6 +524,12 @@ elif page == "Player Explorer":
                         use_container_width=True,
                         hide_index=True
                     )
+                    st.download_button(
+    label="Download provider connections (CSV)",
+    data=links.to_csv(index=False).encode("utf-8"),
+    file_name=f"player_{selected_player}_providers.csv",
+    mime="text/csv"
+                    )
                 else:
                     st.dataframe(
                         links,

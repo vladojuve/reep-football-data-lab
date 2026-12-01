@@ -577,6 +577,39 @@ elif page == "Player Explorer":
                         )
 
                         def provider_url(row):
+    provider = str(row["provider"]).lower().strip()
+    external_id = str(row["external_id"]).strip()
+
+    player_slug = (
+        player_name.lower()
+        .replace(" ", "-")
+        .replace("'", "")
+    )
+
+    # Transfermarkt
+    if provider == "transfermarkt" and external_id.isdigit():
+        return f"https://www.transfermarkt.com/-/profil/spieler/{external_id}"
+
+    # WhoScored
+    if provider == "whoscored" and external_id.isdigit():
+        return f"https://www.whoscored.com/Players/{external_id}/Show"
+
+    # SofaScore
+    if provider == "sofascore" and external_id.isdigit():
+        return f"https://www.sofascore.com/football/player/{player_slug}/{external_id}"
+
+    # FotMob
+    if provider == "fotmob" and external_id.isdigit():
+        return f"https://www.fotmob.com/players/{external_id}/{player_slug}"
+
+    # FBref — Google fallback because the ID format requires verification
+    if provider == "fbref":
+        query = quote_plus(f"{player_name} site:fbref.com/en/players")
+        return f"https://www.google.com/search?q={query}"
+
+    # Default fallback for all other providers
+    query = quote_plus(f"{player_name} {provider} {external_id}")
+    return f"https://www.google.com/search?q={query}"
 
                             provider = str(
                                 row["provider"]

@@ -552,6 +552,7 @@ elif page == "Player Explorer":
 
             if not links.empty:
 
+                
                 preferred_columns = [
                     "provider",
                     "external_id",
@@ -565,131 +566,75 @@ elif page == "Player Explorer":
 
                 if display_columns:
 
+                    player_name = str(
+                        player_info.iloc[0]["canonical_name"]
+                    )
+
+                    def provider_url(row):
+                        provider = str(row["provider"]).lower().strip()
+                        external_id = str(row["external_id"]).strip()
+
+                        player_slug = (
+                            player_name.lower()
+                            .replace(" ", "-")
+                            .replace("'", "")
+                        )
+
+                        # Transfermarkt
+                        if provider == "transfermarkt" and external_id.isdigit():
+                            return f"https://www.transfermarkt.com/-/profil/spieler/{external_id}"
+
+                        # WhoScored
+                        if provider == "whoscored" and external_id.isdigit():
+                            return f"https://www.whoscored.com/Players/{external_id}/Show"
+
+                        # SofaScore
+                        if provider == "sofascore" and external_id.isdigit():
+                            return f"https://www.sofascore.com/football/player/{player_slug}/{external_id}"
+
+                        # FotMob
+                        if provider == "fotmob" and external_id.isdigit():
+                            return f"https://www.fotmob.com/players/{external_id}/{player_slug}"
+
+                        # Google fallback
+                        query = quote_plus(
+                            f"{player_name} {provider} {external_id}"
+                        )
+
+                        return f"https://www.google.com/search?q={query}"
+
                     display_data = links[display_columns].copy()
 
-                    if (
-                        "provider" in display_columns
-                        and "external_id" in display_columns
-                    ):
+                    display_data["Open profile"] = links.apply(
+                        provider_url,
+                        axis=1
+                    )
 
-                        player_name = str(
-                            player_info.iloc[0]["canonical_name"]
-                        )
-
-                        def provider_url(row):
-    provider = str(row["provider"]).lower().strip()
-    external_id = str(row["external_id"]).strip()
-
-    player_slug = (
-        player_name.lower()
-        .replace(" ", "-")
-        .replace("'", "")
-    )
-
-    # Transfermarkt
-    if provider == "transfermarkt" and external_id.isdigit():
-        return f"https://www.transfermarkt.com/-/profil/spieler/{external_id}"
-
-    # WhoScored
-    if provider == "whoscored" and external_id.isdigit():
-        return f"https://www.whoscored.com/Players/{external_id}/Show"
-
-    # SofaScore
-    if provider == "sofascore" and external_id.isdigit():
-        return f"https://www.sofascore.com/football/player/{player_slug}/{external_id}"
-
-    # FotMob
-    if provider == "fotmob" and external_id.isdigit():
-        return f"https://www.fotmob.com/players/{external_id}/{player_slug}"
-
-    # FBref — Google fallback because the ID format requires verification
-    if provider == "fbref":
-        query = quote_plus(f"{player_name} site:fbref.com/en/players")
-        return f"https://www.google.com/search?q={query}"
-
-    # Default fallback for all other providers
-    query = quote_plus(f"{player_name} {provider} {external_id}")
-    return f"https://www.google.com/search?q={query}"
-
-                            provider = str(
-                                row["provider"]
-                            ).lower()
-
-                            external_id = str(
-                                row["external_id"]
-                            ).strip()
-
-                            if (
-                                provider == "transfermarkt"
-                                and external_id.isdigit()
-                            ):
-
-                                return (
-                                    "https://www.transfermarkt.com/"
-                                    f"-/profil/spieler/{external_id}"
-                                )
-
-                            if (
-                                provider == "whoscored"
-                                and external_id.isdigit()
-                            ):
-
-                                return (
-                                    "https://www.whoscored.com/"
-                                    f"Players/{external_id}/Show"
-                                )
-
-                            query = quote_plus(
-                                f"{player_name} {provider} {external_id}"
+                    st.dataframe(
+                        display_data,
+                        use_container_width=True,
+                        hide_index=True,
+                        column_config={
+                            "Open profile": st.column_config.LinkColumn(
+                                "Open profile",
+                                display_text="Open"
                             )
+                        }
+                    )
 
-                            return (
-                                "https://www.google.com/search?q="
-                                f"{query}"
-                            )
-
-                        display_data["Open profile"] = links.apply(
-                            provider_url,
-                            axis=1
-                        )
-
-                        st.dataframe(
-                            display_data,
-                            use_container_width=True,
-                            hide_index=True,
-                            column_config={
-                                "Open profile":
-                                    st.column_config.LinkColumn(
-                                        "Open profile",
-                                        display_text="Open"
-                                    )
-                            }
-                        )
-
-                    else:
-
-                        st.dataframe(
-                            display_data,
-                            use_container_width=True,
-                            hide_index=True
-                        )
+                    st.download_button(
+                        label="Download provider connections (CSV)",
+                        data=links.to_csv(index=False).encode("utf-8"),
+                        file_name=f"player_{selected_player}_providers.csv",
+                        mime="text/csv"
+                    )
 
                 else:
-
                     st.dataframe(
                         links,
                         use_container_width=True,
                         hide_index=True
                     )
-
-                st.download_button(
-                    label="Download provider connections (CSV)",
-                    data=links.to_csv(index=False).encode("utf-8"),
-                    file_name=(
-                        f"player_{selected_player}_providers.csv"
-                    ),
-                    mime="text/csv"
-                )
 
                 if "provider" in links.columns:
 
@@ -697,14 +642,35 @@ elif page == "Player Explorer":
                         links.groupby("provider")
                         .size()
                         .reset_index(name="connections")
-                        .sort_values(
-                            "connections",
-                            ascending=True
-                        )
+                        .sort_values("connections", ascending=True)
                     )
 
                     st.subheader("Provider Distribution")
 
+                    fig = px.bar(
+                        provider_summary,
+                        x="connections",
+                        y="provider",
+                        orientation="h",
+                        color="connections",
+                        template="plotly_dark",
+                        color_continuous_scale="Blues",
+                        text="connections"
+                    )
+
+                    fig.update_layout(
+                        paper_bgcolor="#0b1120",
+                        plot_bgcolor="#0b1120",
+                        font_color="#e8edf5",
+                        xaxis_title="Number of connections",
+                        yaxis_title="Provider",
+                        showlegend=False
+                    )
+
+                    st.plotly_chart(
+                        fig,
+                        use_container_width=True
+                    )
                     fig = px.bar(
                         provider_summary,
                         x="connections",

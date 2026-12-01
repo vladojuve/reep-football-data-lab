@@ -442,9 +442,7 @@ elif page == "Player Explorer":
 
             selected_player = st.selectbox(
                 "Select player profile",
-                players["ree p_id"].tolist()
-                if "ree p_id" in players.columns
-                else players["ree p_id"].tolist()
+                players["reep_id"].tolist()
             )
 
 

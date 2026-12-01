@@ -44,8 +44,10 @@ except Exception as e:
 
 @st.cache_data(show_spinner=False)
 def get_table_names():
-    return con.execute("SELECT table_name FROM information_schema.tables WHERE table_schema='reep' ORDER BY table_name").df()["table_name"].tolist()
-
+    return con.execute(
+        "SELECT table_name FROM information_schema.tables "
+        "WHERE table_catalog='reep' ORDER BY table_name"
+    ).df()["table_name"].tolist()
 TABLES = get_table_names()
 
 def cols(table):

@@ -1,6 +1,13 @@
+import os
+import urllib.request
 import streamlit as st
 import pandas as pd
 import plotly.express as px
+import duckdb
+
+# ==========================================
+# PAGE CONFIG
+# ==========================================
 
 st.set_page_config(
     page_title="Reep Football Data Lab",
@@ -9,456 +16,490 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-# =========================
-# THEME / CSS
-# =========================
-
 st.markdown("""
 <style>
-    .stApp {
-        background: #0b1120;
-        color: #e8edf5;
-    }
-
-    [data-testid="stSidebar"] {
-        background: #111827;
-        border-right: 1px solid #263244;
-    }
-
-    [data-testid="stSidebar"] * {
-        color: #e8edf5 !important;
-    }
-
-    .block-container {
-        padding-top: 2rem;
-        padding-bottom: 2rem;
-        max-width: 1500px;
-    }
-
-    h1, h2, h3 {
-        color: #f8fafc !important;
-    }
-
-    .subtitle {
-        color: #94a3b8;
-        font-size: 16px;
-        margin-bottom: 25px;
-    }
-
-    .metric-card {
-        background: linear-gradient(135deg, #172235, #111827);
-        border: 1px solid #26364d;
-        padding: 20px;
-        border-radius: 16px;
-        min-height: 135px;
-        margin-bottom: 10px;
-    }
-
-    .metric-label {
-        color: #94a3b8;
-        font-size: 14px;
-        margin-bottom: 12px;
-    }
-
-    .metric-value {
-        color: #f8fafc;
-        font-size: 32px;
-        font-weight: 700;
-    }
-
-    .metric-description {
-        color: #64748b;
-        font-size: 12px;
-        margin-top: 8px;
-    }
-
-    .section-card {
-        background: #111827;
-        border: 1px solid #263244;
-        padding: 20px;
-        border-radius: 16px;
-    }
-
-    .demo-banner {
-        background: #172554;
-        border: 1px solid #3b82f6;
-        color: #bfdbfe;
-        padding: 14px 18px;
-        border-radius: 12px;
-        margin-bottom: 25px;
-    }
-
-    div[data-testid="stMetric"] {
-        background: #172235;
-        border: 1px solid #26364d;
-        padding: 18px;
-        border-radius: 14px;
-    }
-
-    div[data-testid="stMetricLabel"] {
-        color: #94a3b8 !important;
-    }
-
-    div[data-testid="stMetricValue"] {
-        color: #f8fafc !important;
-    }
-
-    .stButton button {
-        border-radius: 10px;
-    }
-
-    hr {
-        border-color: #263244;
-    }
+.stApp {
+    background: #0b1120;
+    color: #e8edf5;
+}
+[data-testid="stSidebar"] {
+    background: #111827;
+    border-right: 1px solid #263244;
+}
+h1, h2, h3 {
+    color: #f8fafc !important;
+}
+.metric-card {
+    background: linear-gradient(135deg, #172235, #111827);
+    border: 1px solid #263644;
+    padding: 18px;
+    border-radius: 14px;
+}
 </style>
 """, unsafe_allow_html=True)
 
-# =========================
-# DEMO DATA
-# =========================
 
-providers = pd.DataFrame({
-    "Provider": [
-        "Wyscout",
-        "API-Football",
-        "BeSoccer",
-        "WorldFootball",
-        "Driblab",
-        "SciSports",
-        "SkillCorner",
-        "Transfermarkt"
-    ],
-    "Players": [370, 220, 310, 280, 180, 240, 260, 420],
-    "Teams": [80, 120, 90, 100, 70, 60, 75, 140],
-    "Matches": [520, 800, 450, 300, 240, 180, 260, 390]
-})
+# ==========================================
+# DATABASE DOWNLOAD
+# ==========================================
 
-# IMPORTANT: This is illustrative demo data only.
-# Actual Reep Register counts will replace it later.
+DB_URL = (
+    "https://github.com/vladojuve/"
+    "reep-football-data-lab/releases/download/"
+    "v1.0/reep-register.duckdb"
+)
 
-# =========================
-# SIDEBAR
-# =========================
+DB_PATH = "/tmp/reep-register.duckdb"
 
-st.sidebar.markdown("## ⚽ Reep Football Lab")
-st.sidebar.caption("DATA INTELLIGENCE PLATFORM")
-st.sidebar.markdown("---")
+
+def download_database():
+
+    if os.path.exists(DB_PATH):
+        if os.path.getsize(DB_PATH) > 300_000_000:
+            return True
+
+    st.info("First launch: downloading the Reep database (approximately 307 MB).")
+
+    temporary_path = DB_PATH + ".download"
+
+    try:
+        request = urllib.request.Request(
+            DB_URL,
+            headers={"User-Agent": "Reep-Football-Data-Lab"}
+        )
+
+        with urllib.request.urlopen(request, timeout=180) as response:
+            total = int(response.headers.get("Content-Length", 0))
+            downloaded = 0
+
+            progress = st.progress(0)
+            status = st.empty()
+
+            with open(temporary_path, "wb") as file:
+                while True:
+                    chunk = response.read(1024 * 1024)
+
+                    if not chunk:
+                        break
+
+                    file.write(chunk)
+                    downloaded += len(chunk)
+
+                    if total:
+                        progress.progress(
+                            min(downloaded / total, 1.0)
+                        )
+
+                    status.text(
+                        f"Downloaded {downloaded / 1024 / 1024:.1f} MB"
+                    )
+
+        os.replace(temporary_path, DB_PATH)
+        status.success("Database downloaded successfully.")
+        return True
+
+    except Exception as error:
+        if os.path.exists(temporary_path):
+            os.remove(temporary_path)
+
+        st.error(f"Database download failed: {error}")
+        return False
+
+
+# ==========================================
+# DATABASE CONNECTION
+# ==========================================
+
+@st.cache_resource
+def connect_database(path):
+
+    connection = duckdb.connect(
+        database=":memory:"
+    )
+
+    connection.execute(
+        f"ATTACH '{path}' AS reep (READ_ONLY)"
+    )
+
+    return connection
+
+
+def get_columns(connection, table):
+
+    result = connection.execute(
+        f"DESCRIBE reep.main.{table}"
+    ).fetchall()
+
+    return [row[0] for row in result]
+
+
+# ==========================================
+# START APPLICATION
+# ==========================================
+
+st.sidebar.title("⚽ Reep Football Data Lab")
+st.sidebar.caption("Football Data Intelligence Platform")
+st.sidebar.divider()
+
+if not download_database():
+    st.stop()
+
+try:
+    con = connect_database(DB_PATH)
+
+    entity_columns = get_columns(con, "entities")
+    bridge_columns = get_columns(con, "bridges")
+    alias_columns = get_columns(con, "provider_aliases")
+
+except Exception as error:
+    st.error(f"Database connection error: {error}")
+    st.stop()
+
+
+# ==========================================
+# DATABASE INFORMATION
+# ==========================================
+
+entity_count = con.execute(
+    "SELECT COUNT(*) FROM reep.main.entities"
+).fetchone()[0]
+
+bridge_count = con.execute(
+    "SELECT COUNT(*) FROM reep.main.bridges"
+).fetchone()[0]
+
+alias_count = con.execute(
+    "SELECT COUNT(*) FROM reep.main.provider_aliases"
+).fetchone()[0]
+
+entity_types = con.execute("""
+    SELECT entity_type, COUNT(*) AS records
+    FROM reep.main.entities
+    GROUP BY entity_type
+    ORDER BY records DESC
+""").fetchdf()
+
+
+# ==========================================
+# NAVIGATION
+# ==========================================
 
 page = st.sidebar.radio(
     "NAVIGATION",
     [
         "Overview",
         "Provider Coverage",
+        "Entity Explorer",
         "Player Explorer",
-        "Team Explorer",
-        "Match Explorer",
-        "Data Connections"
+        "Database Structure"
     ]
 )
 
-st.sidebar.markdown("---")
-st.sidebar.markdown("### DATA STATUS")
-st.sidebar.warning("Demo mode")
-st.sidebar.caption("Real Reep database connection: pending")
+st.sidebar.divider()
+st.sidebar.success("LIVE DATABASE CONNECTED")
+st.sidebar.caption("Source: Reep Register v1.0")
 
-# =========================
+
+# ==========================================
 # HEADER
-# =========================
+# ==========================================
 
-st.markdown("# ⚽ Reep Football Data Lab")
+st.title("⚽ Reep Football Data Lab")
+
 st.markdown(
-    '<div class="subtitle">Football data intelligence · Identity mapping · Provider coverage</div>',
-    unsafe_allow_html=True
+    "Football data intelligence | Identity mapping | Provider coverage"
 )
 
-st.markdown("""
-<div class="demo-banner">
-<b>DEMO MODE</b> — Visual prototype.
-All figures and charts currently shown are illustrative.
-Real Reep Register data will be connected next.
-</div>
-""", unsafe_allow_html=True)
+st.divider()
 
-# =========================
+
+# ==========================================
 # OVERVIEW
-# =========================
+# ==========================================
 
 if page == "Overview":
 
-    st.markdown("## Dashboard Overview")
+    st.header("Dashboard Overview")
 
-    # KPI ROW
-    col1, col2, col3, col4 = st.columns(4)
+    c1, c2, c3 = st.columns(3)
 
-    with col1:
-        st.metric("Providers", "8", "Sources tracked")
+    c1.metric(
+        "Entities",
+        f"{entity_count:,}"
+    )
 
-    with col2:
-        st.metric("Player records", "Demo", "Illustrative data")
+    c2.metric(
+        "Provider Connections",
+        f"{bridge_count:,}"
+    )
 
-    with col3:
-        st.metric("Team records", "Demo", "Illustrative data")
+    c3.metric(
+        "Provider Aliases",
+        f"{alias_count:,}"
+    )
 
-    with col4:
-        st.metric("Match records", "Demo", "Illustrative data")
+    st.divider()
 
-    st.markdown("---")
+    left, right = st.columns(2)
 
-    left, right = st.columns([1.2, 1])
-
-    # PLAYER COVERAGE
     with left:
-        st.markdown("### Player Coverage")
+
+        st.subheader("Entity Distribution")
 
         fig = px.bar(
-            providers,
-            x="Provider",
-            y="Players",
-            color="Players",
-            color_continuous_scale=["#2563eb", "#06b6d4", "#34d399"],
+            entity_types,
+            x="entity_type",
+            y="records",
+            color="records",
+            template="plotly_dark",
+            color_continuous_scale="Blues"
+        )
+
+        fig.update_layout(
+            paper_bgcolor="#0b1120",
+            plot_bgcolor="#0b1120",
+            font_color="#e8edf5",
+            xaxis_title="Entity Type",
+            yaxis_title="Records"
+        )
+
+        st.plotly_chart(fig, use_container_width=True)
+
+    with right:
+
+        st.subheader("Entity Type Breakdown")
+
+        fig = px.pie(
+            entity_types,
+            names="entity_type",
+            values="records",
+            hole=0.55,
             template="plotly_dark"
         )
 
         fig.update_layout(
-            paper_bgcolor="#111827",
-            plot_bgcolor="#111827",
-            font_color="#e8edf5",
-            showlegend=False,
-            coloraxis_showscale=False,
-            margin=dict(l=10, r=10, t=30, b=10)
+            paper_bgcolor="#0b1120",
+            font_color="#e8edf5"
         )
-
-        fig.update_xaxes(tickangle=-35)
 
         st.plotly_chart(fig, use_container_width=True)
 
-    # PROVIDER COMPARISON
-    with right:
-        st.markdown("### Provider Comparison")
-
-        comparison = providers.melt(
-            id_vars="Provider",
-            value_vars=["Players", "Teams", "Matches"],
-            var_name="Entity",
-            value_name="Records"
-        )
-
-        fig2 = px.bar(
-            comparison,
-            x="Provider",
-            y="Records",
-            color="Entity",
-            barmode="group",
-            color_discrete_map={
-                "Players": "#38bdf8",
-                "Teams": "#a78bfa",
-                "Matches": "#34d399"
-            },
-            template="plotly_dark"
-        )
-
-        fig2.update_layout(
-            paper_bgcolor="#111827",
-            plot_bgcolor="#111827",
-            font_color="#e8edf5",
-            margin=dict(l=10, r=10, t=30, b=10)
-        )
-
-        fig2.update_xaxes(tickangle=-35)
-
-        st.plotly_chart(fig2, use_container_width=True)
-
-    st.markdown("---")
-    st.markdown("### Provider Directory")
-
+    st.subheader("Entity Records")
     st.dataframe(
-        providers,
+        entity_types,
         use_container_width=True,
         hide_index=True
     )
 
-# =========================
+
+# ==========================================
 # PROVIDER COVERAGE
-# =========================
+# ==========================================
 
 elif page == "Provider Coverage":
 
-    st.markdown("## Provider Coverage Analysis")
-    st.caption("Compare the illustrative coverage of data providers.")
+    st.header("Provider Coverage Analysis")
 
-    selected_providers = st.multiselect(
-        "Select providers",
-        providers["Provider"].tolist(),
-        default=providers["Provider"].tolist()
+    if "provider" not in bridge_columns:
+        st.warning(
+            "The provider column was not found in the bridges table."
+        )
+
+    else:
+
+        provider_sql = """
+            SELECT
+                provider,
+                COUNT(*) AS connections
+        """
+
+        if "entity_type" in bridge_columns:
+            provider_sql += ", entity_type"
+
+        if "external_id" in bridge_columns:
+            provider_sql += ", COUNT(DISTINCT external_id) AS unique_external_ids"
+
+        provider_sql += " FROM reep.main.bridges GROUP BY provider"
+
+        if "entity_type" in bridge_columns:
+            provider_sql += ", entity_type"
+
+        provider_sql += " ORDER BY connections DESC"
+
+        coverage = con.execute(provider_sql).fetchdf()
+
+        st.subheader("Provider Connections")
+
+        if "entity_type" in coverage.columns:
+
+            fig = px.bar(
+                coverage,
+                x="provider",
+                y="connections",
+                color="entity_type",
+                barmode="group",
+                template="plotly_dark"
+            )
+
+        else:
+
+            fig = px.bar(
+                coverage,
+                x="provider",
+                y="connections",
+                template="plotly_dark"
+            )
+
+        fig.update_layout(
+            paper_bgcolor="#0b1120",
+            plot_bgcolor="#0b1120",
+            font_color="#e8edf5"
+        )
+
+        st.plotly_chart(fig, use_container_width=True)
+
+        st.subheader("Provider Data Table")
+
+        st.dataframe(
+            coverage,
+            use_container_width=True,
+            hide_index=True
+        )
+
+
+# ==========================================
+# ENTITY EXPLORER
+# ==========================================
+
+elif page == "Entity Explorer":
+
+    st.header("Entity Explorer")
+
+    selected_type = st.selectbox(
+        "Select entity type",
+        entity_types["entity_type"].tolist()
     )
 
-    filtered = providers[
-        providers["Provider"].isin(selected_providers)
-    ]
-
-    entity = st.selectbox(
-        "Entity type",
-        ["Players", "Teams", "Matches"]
+    limit = st.selectbox(
+        "Number of results",
+        [50, 100, 250, 500]
     )
 
-    fig = px.bar(
-        filtered,
-        x="Provider",
-        y=entity,
-        color=entity,
-        color_continuous_scale=["#2563eb", "#06b6d4", "#34d399"],
-        template="plotly_dark"
-    )
+    results = con.execute("""
+        SELECT *
+        FROM reep.main.entities
+        WHERE entity_type = ?
+        LIMIT ?
+    """, [selected_type, limit]).fetchdf()
 
-    fig.update_layout(
-        paper_bgcolor="#111827",
-        plot_bgcolor="#111827",
-        font_color="#e8edf5",
-        coloraxis_showscale=False
+    st.write(
+        f"Showing {len(results):,} records for: {selected_type}"
     )
-
-    st.plotly_chart(fig, use_container_width=True)
 
     st.dataframe(
-        filtered,
+        results,
         use_container_width=True,
         hide_index=True
     )
 
-# =========================
+
+# ==========================================
 # PLAYER EXPLORER
-# =========================
+# ==========================================
 
 elif page == "Player Explorer":
 
-    st.markdown("## 🔎 Player Explorer")
-
-    st.info("The real player search will be connected to the Reep database.")
+    st.header("Player Explorer")
 
     search = st.text_input(
         "Search player",
         placeholder="Enter player name..."
     )
 
-    st.markdown("### Planned player profile")
+    if search:
 
-    st.markdown("""
-    - Player name
-    - Reep ID
-    - Identity confidence
-    - Transfermarkt ID
-    - Wyscout ID
-    - BeSoccer ID
-    - SciSports ID
-    - SkillCorner ID
-    - Other provider links
-    """)
+        players = con.execute("""
+            SELECT
+                reep_id,
+                canonical_name,
+                country,
+                gender
+            FROM reep.main.entities
+            WHERE entity_type = 'player'
+              AND canonical_name ILIKE ?
+            LIMIT 100
+        """, [f"%{search}%"]).fetchdf()
 
-# =========================
-# TEAM EXPLORER
-# =========================
+        st.subheader("Search Results")
 
-elif page == "Team Explorer":
+        st.dataframe(
+            players,
+            use_container_width=True,
+            hide_index=True
+        )
 
-    st.markdown("## 🏟️ Team Explorer")
+        if len(players) > 0:
 
-    st.info("Team identity mapping will be connected to Reep Register.")
+            selected_player = st.selectbox(
+                "Select player profile",
+                players["ree p_id"].tolist()
+                if "ree p_id" in players.columns
+                else players["ree p_id"].tolist()
+            )
 
-    st.markdown("""
-    Planned features:
 
-    - Team search
-    - Reep team ID
-    - Provider identifiers
-    - Country
-    - Competition
-    - Cross-provider mapping
-    """)
+# ==========================================
+# DATABASE STRUCTURE
+# ==========================================
 
-# =========================
-# MATCH EXPLORER
-# =========================
+elif page == "Database Structure":
 
-elif page == "Match Explorer":
+    st.header("Database Structure")
 
-    st.markdown("## 🗓️ Match Explorer")
+    tables = [
+        "entities",
+        "bridges",
+        "provider_aliases",
+        "overlay_aliases",
+        "overlay_links",
+        "redirects",
+        "release_metadata"
+    ]
 
-    st.info("Match search and cross-provider matching will be added.")
+    selected_table = st.selectbox(
+        "Select table",
+        tables
+    )
 
-    st.markdown("""
-    Planned features:
+    columns = get_columns(con, selected_table)
 
-    - Match search
-    - Date
-    - Home team
-    - Away team
-    - Competition
-    - Provider match IDs
-    - Cross-provider match links
-    """)
-
-# =========================
-# DATA CONNECTIONS
-# =========================
-
-elif page == "Data Connections":
-
-    st.markdown("## 🔗 Data Connections")
-
-    st.markdown("### Providers")
-
-    connection_data = pd.DataFrame({
-        "Provider": [
-            "Wyscout",
-            "API-Football",
-            "BeSoccer",
-            "WorldFootball",
-            "Driblab",
-            "SciSports",
-            "SkillCorner",
-            "Transfermarkt"
-        ],
-        "Status": [
-            "Pending",
-            "Pending",
-            "Pending",
-            "Pending",
-            "Pending",
-            "Pending",
-            "Pending",
-            "Pending"
-        ]
-    })
+    st.subheader(f"{selected_table} — Columns")
 
     st.dataframe(
-        connection_data,
+        pd.DataFrame({"Column": columns}),
         use_container_width=True,
         hide_index=True
     )
 
-    st.markdown("---")
+    preview = con.execute(
+        f"SELECT * FROM reep.main.{selected_table} LIMIT 20"
+    ).fetchdf()
 
-    st.markdown("### Architecture")
+    st.subheader("Table Preview")
 
-    st.code("""
-    Reep Register Database
-            ↓
-        DuckDB Engine
-            ↓
-    Data Processing Layer
-            ↓
-    Streamlit Dashboard
-            ↓
-    Interactive Analytics
-    """, language="text")
+    st.dataframe(
+        preview,
+        use_container_width=True,
+        hide_index=True
+    )
 
-# =========================
+
+# ==========================================
 # FOOTER
-# =========================
+# ==========================================
 
-st.markdown("---")
+st.divider()
 
 st.caption(
-    "Reep Football Data Lab | Prototype | "
-    "Real database integration is the next development stage"
+    "Reep Football Data Lab | Connected to Reep Register Database v1.0"
 )

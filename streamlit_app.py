@@ -561,7 +561,7 @@ if display_columns:
     file_name=f"player_{selected_player}_providers.csv",
     mime="text/csv"
                     )
-                else:
+else:
                     st.dataframe(
                         links,
                         use_container_width=True,

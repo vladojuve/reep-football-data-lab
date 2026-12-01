@@ -4,7 +4,7 @@ import streamlit as st
 import pandas as pd
 import plotly.express as px
 import duckdb
-
+from urllib.parse import quote_plus
 # ==========================================
 # PAGE CONFIG
 # ==========================================

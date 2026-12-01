@@ -100,7 +100,7 @@ if page == "🏠 Dashboard":
         pcol = next((c for c in bc if c.lower() in ["provider", "source", "data_provider"]), None)
         if pcol:
             providers = con.execute(f'SELECT COUNT(DISTINCT "{pcol}") FROM reep."{bridges_table}"').fetchone()[0]
-    m1,m2,m3,m4 = st.columns(2)
+    m1,m2,m3,m4 = st.columns(4)
     m1.metric("Database tables", len(TABLES))
     m2.metric("Total rows across tables", f"{total_rows:,}")
     m3.metric("Entities table rows", f"{ent_count:,}" if ent_count is not None else "N/A")

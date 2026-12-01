@@ -518,12 +518,43 @@ elif page == "Player Explorer":
                     if col in links.columns
                 ]
 
-                if display_columns:
-                    st.dataframe(
-                        links[display_columns],
-                        use_container_width=True,
-                        hide_index=True
-                    )
+                
+if display_columns:
+
+    player_name = str(player_info.iloc[0]["canonical_name"])
+
+    def provider_url(row):
+        provider = str(row["provider"]).lower()
+        external_id = str(row["external_id"]).strip()
+
+        if provider == "transfermarkt" and external_id.isdigit():
+            return f"https://www.transfermarkt.com/-/profil/spieler/{external_id}"
+
+        if provider == "whoscored" and external_id.isdigit():
+            return f"https://www.whoscored.com/Players/{external_id}/Show"
+
+        query = quote_plus(f"{player_name} {provider} {external_id}")
+        return f"https://www.google.com/search?q={query}"
+
+    display_data = links[display_columns].copy()
+
+    display_data["Open profile"] = links.apply(
+        provider_url,
+        axis=1
+    )
+
+    st.dataframe(
+        display_data,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Open profile": st.column_config.LinkColumn(
+                "Open profile",
+                display_text="Open"
+            )
+        }
+    )
+    
                     st.download_button(
     label="Download provider connections (CSV)",
     data=links.to_csv(index=False).encode("utf-8"),

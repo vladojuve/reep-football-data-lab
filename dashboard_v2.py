@@ -52,7 +52,6 @@ h1, h2, h3 {
 # DATABASE
 # =========================================================
 
-@st.cache_resource
 def load_database():
 
     if not os.path.exists(DB_PATH):
@@ -75,7 +74,6 @@ def load_database():
     )
 
     return con
-
 
 try:
     con = load_database()

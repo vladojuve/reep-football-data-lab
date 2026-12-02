@@ -122,25 +122,32 @@ def safe_count(table):
 
 
 def provider_url(provider, external_id, player_name="", namespace=""):
-    """Build a provider profile URL where a stable URL pattern is known.
-    For providers without a dependable public profile URL, return a targeted
-    Google search rather than inventing a profile address.
-    """
-    p = str(provider or "").strip().lower().replace("-", "_").replace(" ", "_")
+    """Return a known provider profile URL, or a targeted search if uncertain."""
+    raw_provider = str(provider or "").strip()
+    p = raw_provider.lower().replace("-", "_").replace(" ", "_")
     eid = str(external_id or "").strip()
     name = str(player_name or "").strip()
-    slug = "-".join(name.lower().split())
-    q = quote_plus(f'"{name}" {provider} {eid}'.strip())
 
-    if not eid or eid.lower() in {"none", "nan"}:
-        return f"https://www.google.com/search?q={q}"
+    # Build an ASCII-friendly player slug for providers that require one.
+    normalized = unicodedata.normalize("NFKD", name)
+    ascii_name = normalized.encode("ascii", "ignore").decode("ascii")
+    slug = "-".join(re.sub(r"[^A-Za-z0-9]+", " ", ascii_name).lower().split())
+    fbref_slug = "-".join(part.capitalize() for part in slug.split("-"))
+    search_query = quote_plus(f'"{name}" {raw_provider} {eid}'.strip())
 
-    # Known provider profile URL formats
+    # Missing IDs cannot safely produce a provider profile URL.
+    if not eid or eid.lower() in {"none", "nan", "null"}:
+        return f"https://www.google.com/search?q={search_query}"
+
+    # Direct profile URLs for providers with recognizable stable patterns.
     if p == "transfermarkt" and str(namespace).lower() in {"spieler", "player", ""}:
         return f"https://www.transfermarkt.com/-/profil/spieler/{eid}"
 
     if p in {"whoscored", "who_scored"}:
         return f"https://www.whoscored.com/Players/{eid}/Show"
+
+    if p == "fbref":
+        return f"https://fbref.com/en/players/{eid}/{fbref_slug}"
 
     if p == "sofascore":
         return f"https://www.sofascore.com/player/{quote_plus(slug)}/{eid}"
@@ -154,9 +161,10 @@ def provider_url(provider, external_id, player_name="", namespace=""):
     if p == "soccerway":
         return f"https://int.soccerway.com/players/{quote_plus(slug)}/{eid}/"
 
-    # WorldFootball profile paths are name-based, so avoid guessing a slug.
-    # All other providers use a targeted search containing the exact ID.
-    return f"https://www.google.com/search?q={q}"
+    # Other providers may use private, changing, or undocumented URL schemes.
+    # Search by the exact player name and Reep-linked external ID instead of
+    # constructing a potentially broken profile URL.
+    return f"https://www.google.com/search?q={search_query}"
 
 
 # =========================================================
@@ -437,6 +445,11 @@ elif page == "👤 Player Explorer":
                 """, [selected_id]).df()
 
                 st.subheader("Provider Connections")
+                st.caption(
+                    "Open profile links are shown in the first column. "
+                    "Direct profiles are used where the provider URL format is known; "
+                    "other providers open a search using the player's exact name and external ID."
+                )
 
                 st.metric(
                     "Total Connections",
@@ -456,6 +469,12 @@ elif page == "👤 Player Explorer":
                         ),
                         axis=1
                     )
+                    # Put the clickable link first so it is visible on mobile
+                    # without horizontal scrolling through every ID column.
+                    display_links = display_links[
+                        ["Open profile"] +
+                        [column for column in display_links.columns if column != "Open profile"]
+                    ]
 
                 st.dataframe(
                     display_links,

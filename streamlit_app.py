@@ -202,7 +202,7 @@ page = st.sidebar.radio(
     ],
 )
 st.sidebar.markdown("---")
-st.sidebar.caption("Reep Football Data Lab v2.5.1")
+st.sidebar.caption("Reep Football Data Lab v2.6")
 
 
 # ------------------------- DASHBOARD -------------------------
@@ -516,8 +516,8 @@ elif page == "👤 Player Explorer":
 elif page == "📊 Player Statistics":
     st.title("📊 Player Statistics")
     st.caption(
-        "Search a player and inspect season performance across competitions. "
-        "Statistics come from API-Football, separately from Reep identity links."
+        "Player performance analysis powered by API-Football. Reep identity links "
+        "remain available in Player Explorer; performance figures are sourced separately."
     )
 
     COMPETITIONS = {
@@ -529,11 +529,12 @@ elif page == "📊 Player Statistics":
         "Champions League": 2,
         "Europa League": 3,
     }
+    SEASONS = [2026, 2025, 2024, 2023, 2022]
 
-    with st.expander("🔑 API-Football connection", expanded=True):
+    with st.expander("🔑 API-Football connection", expanded=False):
         st.markdown(
-            "Use your API-Football key. Do not paste it into GitHub code. "
-            "You can save it in Streamlit secrets as `API_FOOTBALL_KEY`."
+            "Enter your API-Football key or save it in Streamlit secrets as "
+            "`API_FOOTBALL_KEY`. Never paste the key into your GitHub source code."
         )
         saved_key = ""
         try:
@@ -542,17 +543,20 @@ elif page == "📊 Player Statistics":
             pass
         api_key = st.text_input(
             "API key", value=saved_key, type="password",
-            placeholder="Paste your API-Football key"
+            placeholder="Paste your API-Football key", key="v26_api_key"
         )
-        st.caption(
-            "Your account currently reports a Free plan limit of 100 requests/day. "
-            "The seasons available depend on your API plan and endpoint access."
-        )
+        st.caption("Your dashboard previously showed a Free plan allowance of 100 requests/day. "
+                   "Each selected competition and season can use one request per player.")
+
+    if "v26_api_key" not in st.session_state:
+        st.session_state["v26_api_key"] = saved_key if 'saved_key' in locals() else ""
 
     col1, col2 = st.columns(2)
     with col1:
-        # Your Free-plan response indicated access to seasons 2022–2024.
-        season = st.selectbox("Season", [2024, 2023, 2022, 2025, 2026], index=0)
+        selected_seasons = st.multiselect(
+            "Seasons to analyse", SEASONS, default=[2024],
+            help="Choose multiple seasons to compare a player's performance over time."
+        )
     with col2:
         selected_competitions = st.multiselect(
             "Competitions",
@@ -561,17 +565,21 @@ elif page == "📊 Player Statistics":
         )
 
     player_query = st.text_input(
-        "Player name",
-        placeholder="e.g. Dušan Vlahović, Erling Haaland, Lamine Yamal",
+        "Player name", placeholder="e.g. Dusan Vlahovic, Erling Haaland, Lamine Yamal",
+        key="v26_player_query"
+    )
+    compare_query = st.text_input(
+        "Compare with another player (optional)",
+        placeholder="e.g. Lautaro Martinez", key="v26_compare_query"
     )
     normalized_query = clean_ascii_search(player_query)
+    normalized_compare = clean_ascii_search(compare_query)
     if player_query.strip() and normalized_query != player_query.strip():
         st.caption(f"API search text: **{normalized_query}** (normalized for API-Football search rules)")
 
     @st.cache_data(ttl=21600, show_spinner=False)
-    def api_football_search(api_token, query, selected_leagues, selected_season):
+    def api_football_search_v26(api_token, query, selected_leagues, selected_seasons_arg):
         rows, errors = [], []
-        # The API search field rejects diacritics and punctuation.
         safe_query = clean_ascii_search(query)
         if not safe_query:
             return rows, ["Enter a player name using letters and numbers."]
@@ -579,166 +587,263 @@ elif page == "📊 Player Statistics":
             (name, None if name == "Other leagues (global search)" else COMPETITIONS.get(name))
             for name in selected_leagues
         ]
-        for league_name, league_id in targets:
-            params = {"search": safe_query, "season": int(selected_season)}
-            if league_id is not None:
-                params["league"] = int(league_id)
-            url = "https://v3.football.api-sports.io/players?" + urlencode(params)
-            request = urllib.request.Request(
-                url,
-                headers={
-                    "x-apisports-key": api_token,
-                    "User-Agent": "Reep-Football-Data-Lab/2.5.1",
-                },
-            )
-            try:
-                with urllib.request.urlopen(request, timeout=30) as response:
-                    payload = json.loads(response.read().decode("utf-8"))
-                api_errors = payload.get("errors") or {}
-                if api_errors:
-                    if isinstance(api_errors, dict):
-                        detail = "; ".join(f"{k}: {v}" for k, v in api_errors.items())
-                    else:
-                        detail = str(api_errors)
-                    errors.append(f"{league_name}: {detail}")
-                    continue
-                for item in payload.get("response", []) or []:
-                    player = item.get("player") or {}
-                    for stat in item.get("statistics", []) or [{}]:
-                        league = stat.get("league") or {}
-                        games = stat.get("games") or {}
-                        goals = stat.get("goals") or {}
-                        shots = stat.get("shots") or {}
-                        passes = stat.get("passes") or {}
-                        tackles = stat.get("tackles") or {}
-                        duels = stat.get("duels") or {}
-                        dribbles = stat.get("dribbles") or {}
-                        fouls = stat.get("fouls") or {}
-                        cards = stat.get("cards") or {}
-                        rows.append({
-                            "player_id": player.get("id"),
-                            "Player": player.get("name"),
-                            "Age": player.get("age"),
-                            "Nationality": player.get("nationality"),
-                            "Position": games.get("position"),
-                            "Team": (stat.get("team") or {}).get("name"),
-                            "Competition": league.get("name") or league_name,
-                            "Season": league.get("season") or selected_season,
-                            "Appearances": games.get("appearences"),
-                            "Minutes": games.get("minutes"),
-                            "Rating": games.get("rating"),
-                            "Goals": goals.get("total"),
-                            "Assists": goals.get("assists"),
-                            "Shots": shots.get("total"),
-                            "Shots on target": shots.get("on"),
-                            "Key passes": passes.get("key"),
-                            "Pass accuracy": passes.get("accuracy"),
-                            "Tackles": tackles.get("total"),
-                            "Interceptions": tackles.get("interceptions"),
-                            "Duels won": duels.get("won"),
-                            "Dribbles successful": dribbles.get("success"),
-                            "Fouls committed": fouls.get("committed"),
-                            "Yellow cards": cards.get("yellow"),
-                            "Red cards": cards.get("red"),
-                            "API competition query": league_name,
-                        })
-            except urllib.error.HTTPError as exc:
-                detail = exc.read().decode("utf-8", errors="replace")[:300]
-                errors.append(f"{league_name}: HTTP {exc.code} — {detail}")
-            except Exception as exc:
-                errors.append(f"{league_name}: {type(exc).__name__}: {exc}")
+        for season_value in selected_seasons_arg:
+            for league_name, league_id in targets:
+                params = {"search": safe_query, "season": int(season_value)}
+                if league_id is not None:
+                    params["league"] = int(league_id)
+                url = "https://v3.football.api-sports.io/players?" + urlencode(params)
+                request = urllib.request.Request(
+                    url,
+                    headers={
+                        "x-apisports-key": api_token,
+                        "User-Agent": "Reep-Football-Data-Lab/2.6",
+                    },
+                )
+                try:
+                    with urllib.request.urlopen(request, timeout=30) as response:
+                        payload = json.loads(response.read().decode("utf-8"))
+                    api_errors = payload.get("errors") or {}
+                    if api_errors:
+                        if isinstance(api_errors, dict):
+                            detail = "; ".join(f"{k}: {v}" for k, v in api_errors.items())
+                        else:
+                            detail = str(api_errors)
+                        errors.append(f"{league_name} ({season_value}): {detail}")
+                        continue
+                    for item in payload.get("response", []) or []:
+                        player = item.get("player") or {}
+                        for stat in item.get("statistics", []) or [{}]:
+                            league = stat.get("league") or {}
+                            games = stat.get("games") or {}
+                            goals = stat.get("goals") or {}
+                            shots = stat.get("shots") or {}
+                            passes = stat.get("passes") or {}
+                            tackles = stat.get("tackles") or {}
+                            duels = stat.get("duels") or {}
+                            dribbles = stat.get("dribbles") or {}
+                            fouls = stat.get("fouls") or {}
+                            cards = stat.get("cards") or {}
+                            rows.append({
+                                "player_id": player.get("id"),
+                                "Search query": safe_query,
+                                "Player": player.get("name"),
+                                "Age": player.get("age"),
+                                "Nationality": player.get("nationality"),
+                                "Position": games.get("position"),
+                                "Team": (stat.get("team") or {}).get("name"),
+                                "Competition": league.get("name") or league_name,
+                                "League ID": league.get("id") or league_id,
+                                "Season": league.get("season") or season_value,
+                                "Appearances": games.get("appearences"),
+                                "Minutes": games.get("minutes"),
+                                "Rating": games.get("rating"),
+                                "Goals": goals.get("total"),
+                                "Assists": goals.get("assists"),
+                                "Shots": shots.get("total"),
+                                "Shots on target": shots.get("on"),
+                                "Key passes": passes.get("key"),
+                                "Pass accuracy": passes.get("accuracy"),
+                                "Tackles": tackles.get("total"),
+                                "Interceptions": tackles.get("interceptions"),
+                                "Duels won": duels.get("won"),
+                                "Dribbles successful": dribbles.get("success"),
+                                "Fouls committed": fouls.get("committed"),
+                                "Yellow cards": cards.get("yellow"),
+                                "Red cards": cards.get("red"),
+                            })
+                except urllib.error.HTTPError as exc:
+                    detail = exc.read().decode("utf-8", errors="replace")[:250]
+                    errors.append(f"{league_name} ({season_value}): HTTP {exc.code} — {detail}")
+                except Exception as exc:
+                    errors.append(f"{league_name} ({season_value}): {type(exc).__name__}: {exc}")
         return rows, errors
 
+    def add_advanced_metrics(frame):
+        frame = frame.copy()
+        numeric = ["Minutes", "Goals", "Assists", "Shots", "Shots on target",
+                   "Key passes", "Tackles", "Interceptions", "Dribbles successful"]
+        for col in numeric:
+            if col in frame.columns:
+                frame[col] = pd.to_numeric(frame[col], errors="coerce")
+        mins = frame["Minutes"].replace({0: pd.NA}) if "Minutes" in frame.columns else pd.Series(pd.NA, index=frame.index)
+        for source, target in [
+            ("Goals", "Goals / 90"), ("Assists", "Assists / 90"),
+            ("Shots", "Shots / 90"), ("Shots on target", "Shots on target / 90"),
+            ("Key passes", "Key passes / 90"), ("Tackles", "Tackles / 90"),
+        ]:
+            if source in frame.columns:
+                frame[target] = (frame[source] * 90 / mins).round(2)
+        if "Goals" in frame.columns and "Shots" in frame.columns:
+            frame["Goals per shot"] = (frame["Goals"] / frame["Shots"].replace({0: pd.NA})).round(3)
+        if "Shots on target" in frame.columns and "Shots" in frame.columns:
+            frame["Shot accuracy %"] = (100 * frame["Shots on target"] / frame["Shots"].replace({0: pd.NA})).round(1)
+        return frame
+
     if st.button(
-        "🔎 Search player statistics",
-        type="primary",
-        disabled=not (api_key.strip() and normalized_query and selected_competitions),
+        "🔎 Search player statistics", type="primary",
+        disabled=not (st.session_state.get("v26_api_key", "").strip()
+                      and normalized_query and selected_competitions and selected_seasons),
+        key="v26_search_button"
     ):
-        with st.spinner("Searching selected competitions..."):
-            result_rows, result_errors = api_football_search(
-                api_key.strip(), normalized_query, selected_competitions, season
+        token = st.session_state.get("v26_api_key", "").strip()
+        all_rows, all_errors = [], []
+        with st.spinner("Searching API-Football... this may take a moment."):
+            rows_a, errors_a = api_football_search_v26(
+                token, normalized_query, selected_competitions, selected_seasons
             )
-        st.session_state["api_player_rows"] = result_rows
-        st.session_state["api_player_errors"] = result_errors
-        st.session_state["api_player_query_done"] = player_query.strip()
+            all_rows.extend(rows_a)
+            all_errors.extend(errors_a)
+            if normalized_compare:
+                rows_b, errors_b = api_football_search_v26(
+                    token, normalized_compare, selected_competitions, selected_seasons
+                )
+                all_rows.extend(rows_b)
+                all_errors.extend([f"Comparison player — {e}" for e in errors_b])
+        st.session_state["v26_rows"] = all_rows
+        st.session_state["v26_errors"] = all_errors
+        st.session_state["v26_query_done"] = player_query.strip()
+        st.session_state["v26_compare_done"] = compare_query.strip()
 
-    if not api_key:
-        st.info("Enter your API-Football key to activate player-statistics search. Other Reep pages work without it.")
-
-    rows = st.session_state.get("api_player_rows", [])
-    errors = st.session_state.get("api_player_errors", [])
+    rows = st.session_state.get("v26_rows", [])
+    errors = st.session_state.get("v26_errors", [])
     if errors:
-        with st.expander(f"⚠️ Source messages ({len(errors)})", expanded=True):
+        with st.expander(f"⚠️ API messages ({len(errors)})", expanded=False):
             for message in errors:
                 st.write(message)
 
     if rows:
-        stats_df = pd.DataFrame(rows).drop_duplicates(
+        stats_df = pd.DataFrame(rows)
+        stats_df = stats_df.drop_duplicates(
             subset=["player_id", "Competition", "Team", "Season"], keep="first"
         )
+        stats_df = add_advanced_metrics(stats_df)
+        main_name = st.session_state.get("v26_query_done", "")
+        compare_name = st.session_state.get("v26_compare_done", "")
+        main_search_key = clean_ascii_search(main_name).casefold()
+        main_df = stats_df[stats_df["Search query"].astype(str).str.casefold() == main_search_key] if main_name else stats_df
+        if main_df.empty:
+            main_df = stats_df
         st.success(
-            f"Found {len(stats_df):,} player/competition record(s) for "
-            f"“{st.session_state.get('api_player_query_done', '')}”."
+            f"Loaded {len(stats_df):,} player/competition/season record(s). "
+            f"Main search: {main_name or '—'}."
         )
-        labels = stats_df.apply(
-            lambda r: f"{r['Player']} · {r['Team']} · {r['Competition']} · ID {r['player_id']}",
+
+        labels = main_df.apply(
+            lambda r: f"{r['Player']} · {r['Team']} · {r['Competition']} · {int(r['Season'])}",
             axis=1,
         ).tolist()
-        selected_label = st.selectbox("Select player record", labels)
-        selected = stats_df.iloc[labels.index(selected_label)]
+        selected_label = st.selectbox("Select player record", labels, key="v26_selected_record")
+        selected = main_df.iloc[labels.index(selected_label)]
         st.markdown("---")
         st.header(str(selected["Player"]))
         st.caption(
             f"{selected.get('Team', '—')} | {selected.get('Competition', '—')} | "
-            f"{selected.get('Position', '—')} | Season {selected.get('Season', season)}"
+            f"{selected.get('Position', '—')} | Season {selected.get('Season', '—')}"
         )
 
-        metric_sets = [
+        def metric_value(value, digits=1):
+            if pd.isna(value):
+                return "—"
+            if isinstance(value, (float,)):
+                return f"{value:.{digits}f}"
+            return f"{value:,}" if isinstance(value, (int,)) else str(value)
+
+        metric_groups = [
             [("Appearances", "Appearances"), ("Minutes", "Minutes"),
              ("Goals", "Goals"), ("Assists", "Assists")],
             [("Average rating", "Rating"), ("Shots on target", "Shots on target"),
-             ("Key passes", "Key passes"), ("Pass accuracy", "Pass accuracy")],
+             ("Key passes", "Key passes"), ("Pass accuracy %", "Pass accuracy")],
         ]
-        for metric_set in metric_sets:
+        for group in metric_groups:
             cols = st.columns(4)
-            for col, (label, key) in zip(cols, metric_set):
-                value = selected.get(key)
-                col.metric(label, "—" if pd.isna(value) else str(value))
+            for col, (label, key) in zip(cols, group):
+                col.metric(label, metric_value(selected.get(key)))
+
+        st.subheader("⚡ Advanced metrics")
+        advanced_keys = ["Goals / 90", "Assists / 90", "Shots / 90",
+                         "Shots on target / 90", "Key passes / 90", "Tackles / 90",
+                         "Goals per shot", "Shot accuracy %"]
+        available_advanced = [key for key in advanced_keys if key in selected.index]
+        adv_cols = st.columns(4)
+        for i, key in enumerate(available_advanced):
+            adv_cols[i % 4].metric(key, metric_value(selected.get(key), 2))
+        st.caption("Per-90 values are calculated from the returned totals and minutes. "
+                   "Missing provider values remain blank; they are not treated as zero.")
 
         st.subheader("Season statistics")
-        st.dataframe(
-            pd.DataFrame([selected.drop(labels=["API competition query"])]),
-            use_container_width=True, hide_index=True
-        )
-        if len(stats_df) > 1:
-            st.subheader("Player records across competitions")
-            display_cols = [
-                "Player", "Team", "Competition", "Position", "Appearances",
-                "Minutes", "Rating", "Goals", "Assists", "Shots on target",
-                "Key passes", "Pass accuracy", "Tackles", "Interceptions",
-            ]
-            display_cols = [c for c in display_cols if c in stats_df.columns]
-            st.dataframe(stats_df[display_cols], use_container_width=True, hide_index=True)
-            chart_df = stats_df.dropna(subset=["Competition"]).copy()
-            if not chart_df.empty and "Goals" in chart_df.columns:
-                fig = px.bar(chart_df, x="Competition", y="Goals", color="Team",
-                             title="Goals by competition", text_auto=True)
+        display_cols = [c for c in [
+            "Competition", "Season", "Team", "Position", "Appearances", "Minutes", "Rating",
+            "Goals", "Assists", "Shots", "Shots on target", "Key passes", "Pass accuracy",
+            "Tackles", "Interceptions", "Duels won", "Dribbles successful", "Fouls committed",
+            "Yellow cards", "Red cards", "Goals / 90", "Assists / 90", "Shots / 90",
+            "Key passes / 90", "Goals per shot", "Shot accuracy %"
+        ] if c in main_df.columns]
+        st.dataframe(main_df[display_cols], use_container_width=True, hide_index=True)
+
+        st.subheader("📈 Performance charts")
+        chart_df = main_df.copy()
+        if len(chart_df) > 1:
+            chart_df["Season label"] = chart_df["Season"].astype(str) + " · " + chart_df["Competition"].astype(str)
+            chart_metric = st.selectbox(
+                "Choose metric for chart",
+                [c for c in ["Goals", "Assists", "Minutes", "Rating", "Shots on target",
+                             "Key passes", "Goals / 90", "Assists / 90"] if c in chart_df.columns],
+                key="v26_chart_metric"
+            )
+            fig = px.bar(chart_df, x="Season label", y=chart_metric, color="Competition",
+                         title=f"{chart_metric} by season and competition", text_auto=True)
+            fig.update_layout(template="plotly_dark", paper_bgcolor="#08111f",
+                              plot_bgcolor="#08111f", xaxis_title="Season / competition")
+            st.plotly_chart(fig, use_container_width=True)
+        else:
+            st.info("Select more than one season or competition to unlock trend charts.")
+
+        if compare_name:
+            compare_search_key = clean_ascii_search(compare_name).casefold()
+            compare_df = stats_df[stats_df["Search query"].astype(str).str.casefold() == compare_search_key]
+            if not compare_df.empty:
+                st.subheader("⚔️ Player comparison")
+                compare_metrics = ["Appearances", "Minutes", "Goals", "Assists", "Rating",
+                                   "Shots on target", "Key passes", "Goals / 90", "Assists / 90",
+                                   "Shots / 90", "Tackles / 90"]
+                compare_metrics = [m for m in compare_metrics if m in stats_df.columns]
+                compare_main = main_df.groupby("Season", as_index=False)[compare_metrics].mean(numeric_only=True)
+                compare_other = compare_df.groupby("Season", as_index=False)[compare_metrics].mean(numeric_only=True)
+                st.caption(f"{main_name} vs {compare_name} · averages across the selected competitions")
+                for metric in compare_metrics:
+                    left = compare_main[metric].mean() if not compare_main.empty else None
+                    right = compare_other[metric].mean() if not compare_other.empty else None
+                    a, b = st.columns(2)
+                    a.metric(f"{main_name} · {metric}", metric_value(left, 2))
+                    b.metric(f"{compare_name} · {metric}", metric_value(right, 2))
+                comparison_chart = pd.concat([
+                    compare_main.assign(Player=main_name),
+                    compare_other.assign(Player=compare_name)
+                ], ignore_index=True)
+                metric_for_compare = st.selectbox(
+                    "Comparison chart metric", compare_metrics, key="v26_compare_metric"
+                )
+                fig = px.bar(comparison_chart, x="Season", y=metric_for_compare,
+                             color="Player", barmode="group",
+                             title=f"{metric_for_compare}: player comparison", text_auto=True)
                 fig.update_layout(template="plotly_dark", paper_bgcolor="#08111f",
                                   plot_bgcolor="#08111f")
                 st.plotly_chart(fig, use_container_width=True)
+            else:
+                st.warning(f"No comparison records were returned for {compare_name}.")
 
         st.download_button(
-            "⬇ Download player statistics CSV",
-            stats_df.to_csv(index=False),
+            "⬇ Download player statistics CSV", stats_df.to_csv(index=False),
             f"player_statistics_{re.sub(r'[^A-Za-z0-9_-]+', '_', str(selected['Player']))}.csv",
-            "text/csv",
+            "text/csv", key="v26_download_csv"
         )
-        st.caption(
-            "Source: API-Football. Blank values mean the provider did not return that statistic; "
-            "they are not zero."
-        )
-    elif st.session_state.get("api_player_query_done") and not errors:
-        st.warning("No records found. Try a shorter spelling, another season, or different competitions.")
+        st.caption("Source: API-Football. Figures are provider-reported season totals unless marked /90, "
+                   "which is calculated by this app. API coverage depends on plan and competition access.")
+    elif st.session_state.get("v26_query_done") and not errors:
+        st.warning("No records found. Try a shorter spelling, another season, or fewer competitions.")
+    else:
+        st.info("Enter a player name and choose competitions/seasons. Add a second name if you want a comparison.")
 
 
 # ------------------------- ENTITY EXPLORER -------------------------
@@ -796,4 +901,4 @@ elif page == "🗄 Database Explorer":
 # ------------------------- FOOTER -------------------------
 
 st.markdown("---")
-st.caption("⚽ Reep Football Data Lab v2.5.1 | Football Data Intelligence")
+st.caption("⚽ Reep Football Data Lab v2.6 | Football Data Intelligence")

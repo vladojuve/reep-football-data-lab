@@ -187,7 +187,7 @@ page = st.sidebar.radio(
 )
 
 st.sidebar.markdown("---")
-st.sidebar.caption("Reep Football Data Lab v2.0")
+st.sidebar.caption("Reep Football Data Lab v2.2")
 
 
 # =========================================================
@@ -329,64 +329,248 @@ if page == "🏠 Dashboard":
 elif page == "🔗 Provider Analysis":
 
     st.title("🔗 Provider Analysis")
+    st.caption(
+        "Measure how external football data providers are connected "
+        "to Reep identities."
+    )
 
-    if table_exists("bridges"):
-
-        bridge_cols = get_columns("bridges")
-
-        st.write("Bridge table columns:", bridge_cols)
-
-        if "provider" in bridge_cols:
-
-            provider_data = con.execute("""
-                SELECT
-                    provider,
-                    COUNT(*) AS connections
-                FROM reep.main.bridges
-                GROUP BY provider
-                ORDER BY connections DESC
-            """).df()
-
-            st.subheader("Provider Connection Ranking")
-
-            fig = px.bar(
-                provider_data,
-                x="connections",
-                y="provider",
-                orientation="h",
-                text="connections",
-                color="connections",
-                title="Provider Connections"
-            )
-
-            fig.update_layout(
-                template="plotly_dark",
-                paper_bgcolor="#08111f",
-                plot_bgcolor="#08111f",
-                yaxis={"categoryorder": "total ascending"}
-            )
-
-            st.plotly_chart(fig, use_container_width=True)
-
-            st.subheader("Provider Data")
-
-            st.dataframe(
-                provider_data,
-                use_container_width=True,
-                hide_index=True
-            )
-
-            st.download_button(
-                "⬇ Download Provider CSV",
-                provider_data.to_csv(index=False),
-                "provider_analysis.csv",
-                "text/csv"
-            )
-
-    else:
+    if not table_exists("bridges"):
 
         st.warning("Bridges table was not found.")
 
+    else:
+
+        bridge_cols = get_columns("bridges")
+
+        if "provider" not in bridge_cols or "reep_id" not in bridge_cols:
+
+            st.error("The bridges table is missing required provider or reep_id columns.")
+
+        else:
+
+            # Filters
+            filter_left, filter_right = st.columns(2)
+
+            with filter_left:
+                if "entity_type" in bridge_cols:
+                    entity_types = con.execute("""
+                        SELECT DISTINCT entity_type
+                        FROM reep.main.bridges
+                        WHERE entity_type IS NOT NULL
+                        ORDER BY entity_type
+                    """).df()["entity_type"].astype(str).tolist()
+
+                    selected_types = st.multiselect(
+                        "Entity type",
+                        entity_types,
+                        default=entity_types
+                    )
+                else:
+                    selected_types = []
+
+            with filter_right:
+                provider_options = con.execute("""
+                    SELECT DISTINCT provider
+                    FROM reep.main.bridges
+                    WHERE provider IS NOT NULL
+                    ORDER BY provider
+                """).df()["provider"].astype(str).tolist()
+
+                selected_providers = st.multiselect(
+                    "Providers",
+                    provider_options,
+                    default=provider_options
+                )
+
+            conditions = []
+            params = []
+
+            if "entity_type" in bridge_cols and selected_types:
+                placeholders = ", ".join(["?"] * len(selected_types))
+                conditions.append(f"entity_type IN ({placeholders})")
+                params.extend(selected_types)
+            elif "entity_type" in bridge_cols and not selected_types:
+                conditions.append("1 = 0")
+
+            if selected_providers:
+                placeholders = ", ".join(["?"] * len(selected_providers))
+                conditions.append(f"provider IN ({placeholders})")
+                params.extend(selected_providers)
+            else:
+                conditions.append("1 = 0")
+
+            where_sql = " WHERE " + " AND ".join(conditions) if conditions else ""
+
+            # Main provider-level aggregation
+            namespace_expr = (
+                "COUNT(DISTINCT namespace)"
+                if "namespace" in bridge_cols
+                else "0"
+            )
+
+            provider_data = con.execute(f"""
+                SELECT
+                    provider,
+                    COUNT(*) AS connections,
+                    COUNT(DISTINCT reep_id) AS linked_reep_ids,
+                    {namespace_expr} AS namespaces
+                FROM reep.main.bridges
+                {where_sql}
+                GROUP BY provider
+                ORDER BY connections DESC
+            """, params).df()
+
+            total_connections = int(provider_data["connections"].sum()) if not provider_data.empty else 0
+            linked_entities = int(
+                con.execute(f"""
+                    SELECT COUNT(DISTINCT reep_id)
+                    FROM reep.main.bridges
+                    {where_sql}
+                """, params).fetchone()[0]
+            )
+
+            provider_count = len(provider_data)
+
+            metric1, metric2, metric3 = st.columns(3)
+            metric1.metric("Connections in selection", f"{total_connections:,}")
+            metric2.metric("Linked Reep IDs", f"{linked_entities:,}")
+            metric3.metric("Providers selected", f"{provider_count:,}")
+
+            st.markdown("---")
+
+            if provider_data.empty:
+
+                st.info("No records match the selected filters.")
+
+            else:
+
+                chart_col, table_col = st.columns([1.25, 1])
+
+                with chart_col:
+                    st.subheader("Provider Connection Ranking")
+
+                    fig = px.bar(
+                        provider_data.sort_values("connections", ascending=True),
+                        x="connections",
+                        y="provider",
+                        orientation="h",
+                        text="connections",
+                        color="connections",
+                        color_continuous_scale="Blues",
+                        title="Total provider connections"
+                    )
+
+                    fig.update_layout(
+                        template="plotly_dark",
+                        paper_bgcolor="#08111f",
+                        plot_bgcolor="#08111f",
+                        yaxis_title="",
+                        xaxis_title="Connections",
+                        coloraxis_showscale=False
+                    )
+
+                    st.plotly_chart(fig, use_container_width=True)
+
+                with table_col:
+                    st.subheader("Provider Coverage")
+                    coverage = provider_data.copy()
+                    coverage["connections per Reep ID"] = (
+                        coverage["connections"] /
+                        coverage["linked_reep_ids"].replace(0, pd.NA)
+                    ).round(2)
+                    st.dataframe(
+                        coverage,
+                        use_container_width=True,
+                        hide_index=True
+                    )
+
+                st.download_button(
+                    "⬇ Download Provider Summary CSV",
+                    provider_data.to_csv(index=False),
+                    "reep_provider_summary.csv",
+                    "text/csv"
+                )
+
+                # Breakdown by entity type
+                if "entity_type" in bridge_cols:
+                    st.markdown("---")
+                    st.subheader("Provider Coverage by Entity Type")
+
+                    type_data = con.execute(f"""
+                        SELECT
+                            provider,
+                            entity_type,
+                            COUNT(*) AS connections,
+                            COUNT(DISTINCT reep_id) AS linked_reep_ids
+                        FROM reep.main.bridges
+                        {where_sql}
+                        GROUP BY provider, entity_type
+                        ORDER BY provider, connections DESC
+                    """, params).df()
+
+                    if not type_data.empty:
+                        type_fig = px.bar(
+                            type_data,
+                            x="provider",
+                            y="connections",
+                            color="entity_type",
+                            barmode="stack",
+                            title="Connections by provider and entity type",
+                            hover_data=["linked_reep_ids"]
+                        )
+
+                        type_fig.update_layout(
+                            template="plotly_dark",
+                            paper_bgcolor="#08111f",
+                            plot_bgcolor="#08111f",
+                            xaxis_title="Provider",
+                            yaxis_title="Connections"
+                        )
+
+                        st.plotly_chart(type_fig, use_container_width=True)
+
+                        st.dataframe(
+                            type_data,
+                            use_container_width=True,
+                            hide_index=True
+                        )
+
+                        st.download_button(
+                            "⬇ Download Entity Type Breakdown",
+                            type_data.to_csv(index=False),
+                            "reep_provider_by_entity_type.csv",
+                            "text/csv"
+                        )
+
+                # Namespace breakdown
+                if "namespace" in bridge_cols:
+                    st.markdown("---")
+                    st.subheader("Namespace Breakdown")
+
+                    namespace_data = con.execute(f"""
+                        SELECT
+                            provider,
+                            namespace,
+                            COUNT(*) AS connections
+                        FROM reep.main.bridges
+                        {where_sql}
+                        GROUP BY provider, namespace
+                        ORDER BY connections DESC
+                        LIMIT 100
+                    """, params).df()
+
+                    st.dataframe(
+                        namespace_data,
+                        use_container_width=True,
+                        hide_index=True
+                    )
+
+                    st.download_button(
+                        "⬇ Download Namespace Breakdown",
+                        namespace_data.to_csv(index=False),
+                        "reep_provider_namespaces.csv",
+                        "text/csv"
+                    )
 
 # =========================================================
 # PLAYER EXPLORER
@@ -640,6 +824,6 @@ elif page == "🗄 Database Explorer":
 st.markdown("---")
 
 st.caption(
-    "⚽ Reep Football Data Lab v2.0 | "
+    "⚽ Reep Football Data Lab v2.2 | "
     "Football Data Intelligence"
 )

@@ -9,7 +9,7 @@ import streamlit as st
 import plotly.express as px
 
 # =========================================================
-# REEP FOOTBALL DATA LAB — VERSION 2
+# REEP FOOTBALL DATA LAB — VERSION 2.3
 # =========================================================
 
 st.set_page_config(
@@ -123,50 +123,139 @@ def safe_count(table):
     ).fetchone()[0]
 
 
-def provider_url(provider, external_id, player_name="", namespace=""):
-    """Return a known provider profile URL, or a targeted search if uncertain."""
+def normalize_provider(provider):
+    """Normalize provider names so aliases use the same link rules."""
+    value = str(provider or "").strip().lower()
+    value = value.replace("-", "_").replace(" ", "_")
+    aliases = {
+        "who_scored": "whoscored",
+        "be_soccer": "besoccer",
+        "the_athletic": "athletic",
+        "national_football": "national_football",
+        "world_football": "worldfootball",
+        "api football": "api_football",
+    }
+    return aliases.get(value, value)
+
+
+def provider_link(provider, external_id, player_name="", namespace=""):
+    """
+    Return (URL, link_type, destination_label).
+
+    Only providers with a reasonably stable, recognizable profile URL get a
+    direct profile link. Other providers get a targeted search rather than a
+    guessed/broken profile URL.
+    """
     raw_provider = str(provider or "").strip()
-    p = raw_provider.lower().replace("-", "_").replace(" ", "_")
+    p = normalize_provider(raw_provider)
     eid = str(external_id or "").strip()
     name = str(player_name or "").strip()
+    ns = str(namespace or "").strip().lower()
 
-    # Build an ASCII-friendly player slug for providers that require one.
     normalized = unicodedata.normalize("NFKD", name)
     ascii_name = normalized.encode("ascii", "ignore").decode("ascii")
-    slug = "-".join(re.sub(r"[^A-Za-z0-9]+", " ", ascii_name).lower().split())
+    slug = "-".join(
+        re.sub(r"[^A-Za-z0-9]+", " ", ascii_name).lower().split()
+    )
     fbref_slug = "-".join(part.capitalize() for part in slug.split("-"))
-    search_query = quote_plus(f'"{name}" {raw_provider} {eid}'.strip())
 
-    # Missing IDs cannot safely produce a provider profile URL.
-    if not eid or eid.lower() in {"none", "nan", "null"}:
-        return f"https://www.google.com/search?q={search_query}"
+    # Search links are intentionally used when a provider's profile URL
+    # format is not sufficiently reliable or the ID namespace is ambiguous.
+    query_parts = [f'"{name}"' if name else "", raw_provider, eid]
+    query = " ".join(part for part in query_parts if part).strip()
+    search_url = "https://www.google.com/search?q=" + quote_plus(query)
 
-    # Direct profile URLs for providers with recognizable stable patterns.
-    if p == "transfermarkt" and str(namespace).lower() in {"spieler", "player", ""}:
-        return f"https://www.transfermarkt.com/-/profil/spieler/{eid}"
+    if not eid or eid.lower() in {"none", "nan", "null", "0"}:
+        return search_url, "Search", "Search provider"
 
-    if p in {"whoscored", "who_scored"}:
-        return f"https://www.whoscored.com/Players/{eid}/Show"
+    # Stable/recognizable public player profile patterns.
+    if p == "transfermarkt" and ns in {"spieler", "player", ""}:
+        return (
+            f"https://www.transfermarkt.com/-/profil/spieler/{quote_plus(eid)}",
+            "Direct profile",
+            "Transfermarkt profile",
+        )
+
+    if p == "whoscored":
+        return (
+            f"https://www.whoscored.com/Players/{quote_plus(eid)}/Show",
+            "Direct profile",
+            "WhoScored profile",
+        )
 
     if p == "fbref":
-        return f"https://fbref.com/en/players/{eid}/{fbref_slug}"
+        return (
+            f"https://fbref.com/en/players/{quote_plus(eid)}/{quote_plus(fbref_slug)}",
+            "Direct profile",
+            "FBref profile",
+        )
 
     if p == "sofascore":
-        return f"https://www.sofascore.com/player/{quote_plus(slug)}/{eid}"
+        return (
+            f"https://www.sofascore.com/player/{quote_plus(slug)}/{quote_plus(eid)}",
+            "Direct profile",
+            "SofaScore profile",
+        )
 
     if p == "fotmob":
-        return f"https://www.fotmob.com/players/{eid}/{quote_plus(slug)}"
+        return (
+            f"https://www.fotmob.com/players/{quote_plus(eid)}/{quote_plus(slug)}",
+            "Direct profile",
+            "FotMob profile",
+        )
 
-    if p in {"besoccer", "be_soccer"}:
-        return f"https://www.besoccer.com/player/{quote_plus(slug)}/{eid}"
+    if p == "besoccer":
+        return (
+            f"https://www.besoccer.com/player/{quote_plus(slug)}/{quote_plus(eid)}",
+            "Direct profile",
+            "BeSoccer profile",
+        )
 
     if p == "soccerway":
-        return f"https://int.soccerway.com/players/{quote_plus(slug)}/{eid}/"
+        return (
+            f"https://int.soccerway.com/players/{quote_plus(slug)}/{quote_plus(eid)}/",
+            "Direct profile",
+            "Soccerway profile",
+        )
 
-    # Other providers may use private, changing, or undocumented URL schemes.
-    # Search by the exact player name and Reep-linked external ID instead of
-    # constructing a potentially broken profile URL.
-    return f"https://www.google.com/search?q={search_query}"
+    # For all remaining providers, keep the external ID in a focused search.
+    # This avoids presenting speculative URLs as confirmed player profiles.
+    return search_url, "Search", f"Search {raw_provider or 'provider'}"
+
+
+def build_player_link_table(connections, player_name):
+    """Add safe, clickable destinations and a clear direct/search indicator."""
+    result = connections.copy()
+    if result.empty:
+        return result
+
+    urls, link_types, destinations = [], [], []
+    for _, row in result.iterrows():
+        url, link_type, destination = provider_link(
+            row.get("provider", ""),
+            row.get("external_id", ""),
+            player_name,
+            row.get("namespace", ""),
+        )
+        urls.append(url)
+        link_types.append(link_type)
+        destinations.append(destination)
+
+    result["Open profile / search"] = urls
+    result["Link type"] = link_types
+    result["Destination"] = destinations
+
+    preferred = [
+        "provider",
+        "namespace",
+        "external_id",
+        "Link type",
+        "Destination",
+        "Open profile / search",
+    ]
+    ordered = [column for column in preferred if column in result.columns]
+    ordered += [column for column in result.columns if column not in ordered]
+    return result[ordered]
 
 
 # =========================================================
@@ -187,7 +276,7 @@ page = st.sidebar.radio(
 )
 
 st.sidebar.markdown("---")
-st.sidebar.caption("Reep Football Data Lab v2.2")
+st.sidebar.caption("Reep Football Data Lab v2.3")
 
 
 # =========================================================
@@ -578,136 +667,205 @@ elif page == "🔗 Provider Analysis":
 
 elif page == "👤 Player Explorer":
 
-    st.title("👤 Player Explorer")
-
-    search = st.text_input(
-        "Search player",
-        placeholder="Enter player name..."
+    st.title("👤 Player Identity Explorer")
+    st.caption(
+        "Find a player, inspect every Reep-linked provider ID, "
+        "and open the matching profile or a targeted provider search."
     )
 
-    if search and table_exists("entities"):
+    if not table_exists("entities"):
+        st.warning("The entities table was not found.")
+    elif not table_exists("bridges"):
+        st.warning("The bridges table was not found.")
+    else:
+        entity_cols = get_columns("entities")
+        bridge_cols = get_columns("bridges")
 
-        players = con.execute("""
-            SELECT reep_id, canonical_name
-            FROM reep.main.entities
-            WHERE entity_type = 'player'
-              AND canonical_name ILIKE ?
-            ORDER BY canonical_name
-            LIMIT 100
-        """, [f"%{search}%"]).df()
+        required_entity_cols = {"reep_id", "canonical_name", "entity_type"}
+        required_bridge_cols = {"reep_id", "provider", "external_id"}
 
-        st.subheader("Search Results")
-
-        st.dataframe(
-            players,
-            use_container_width=True,
-            hide_index=True
-        )
-
-        if not players.empty:
-
-            selected_name = st.selectbox(
-                "Select player",
-                players["canonical_name"].tolist()
+        if not required_entity_cols.issubset(set(entity_cols)):
+            st.error(
+                "The entities table does not contain the required columns: "
+                "reep_id, canonical_name and entity_type."
+            )
+        elif not required_bridge_cols.issubset(set(bridge_cols)):
+            st.error(
+                "The bridges table does not contain the required columns: "
+                "reep_id, provider and external_id."
+            )
+        else:
+            search = st.text_input(
+                "Search player",
+                placeholder="Enter player name...",
+                key="player_identity_search",
             )
 
-            selected_id = players.loc[
-                players["canonical_name"] == selected_name,
-                "reep_id"
-            ].iloc[0]
+            if search:
+                players = con.execute(
+                    """
+                    SELECT reep_id, canonical_name
+                    FROM reep.main.entities
+                    WHERE entity_type = 'player'
+                      AND canonical_name ILIKE ?
+                    ORDER BY canonical_name
+                    LIMIT 100
+                    """,
+                    [f"%{search.strip()}%"],
+                ).df()
 
-            st.markdown("---")
+                st.subheader("Search Results")
+                st.caption(f"{len(players):,} matching player records (maximum 100).")
 
-            st.header(selected_name)
-
-            st.code(selected_id)
-
-            if table_exists("bridges"):
-
-                links = con.execute("""
-                    SELECT *
-                    FROM reep.main.bridges
-                    WHERE reep_id = ?
-                """, [selected_id]).df()
-
-                st.subheader("Provider Connections")
-                st.caption(
-                    "Open profile links are shown in the first column. "
-                    "Direct profiles are used where the provider URL format is known; "
-                    "other providers open a search using the player's exact name and external ID."
-                )
-
-                st.metric(
-                    "Total Connections",
-                    len(links)
-                )
-
-                # Keep the original provider fields and add a clickable
-                # profile/search link for every connection.
-                display_links = links.copy()
-                if not display_links.empty:
-                    display_links["Open profile"] = display_links.apply(
-                        lambda row: provider_url(
-                            row.get("provider", ""),
-                            row.get("external_id", ""),
-                            selected_name,
-                            row.get("namespace", "")
+                if players.empty:
+                    st.info("No player matched that search. Try another spelling.")
+                else:
+                    # Use Reep ID as the unique option, since names can repeat.
+                    player_options = players["reep_id"].astype(str).tolist()
+                    selected_id = st.selectbox(
+                        "Select player",
+                        player_options,
+                        format_func=lambda rid: (
+                            f"{players.loc[players['reep_id'].astype(str) == rid, 'canonical_name'].iloc[0]}"
+                            f"  ·  {rid}"
                         ),
-                        axis=1
+                        key="selected_player_reep_id",
                     )
-                    # Put the clickable link first so it is visible on mobile
-                    # without horizontal scrolling through every ID column.
-                    display_links = display_links[
-                        ["Open profile"] +
-                        [column for column in display_links.columns if column != "Open profile"]
-                    ]
 
-                st.dataframe(
-                    display_links,
-                    column_config={
-                        "Open profile": st.column_config.LinkColumn(
-                            "Open profile",
-                            help="Open the player's profile at the provider, or a targeted provider search",
-                            display_text="Open"
+                    selected_row = players[
+                        players["reep_id"].astype(str) == str(selected_id)
+                    ].iloc[0]
+                    selected_name = str(selected_row["canonical_name"])
+
+                    st.markdown("---")
+                    st.header(selected_name)
+                    st.code(selected_id, language=None)
+
+                    links = con.execute(
+                        """
+                        SELECT *
+                        FROM reep.main.bridges
+                        WHERE reep_id = ?
+                        ORDER BY provider, namespace, external_id
+                        """,
+                        [selected_id],
+                    ).df()
+
+                    if links.empty:
+                        st.info("This player has no provider connections in the bridges table.")
+                    else:
+                        display_links = build_player_link_table(links, selected_name)
+
+                        direct_count = int((display_links["Link type"] == "Direct profile").sum())
+                        search_count = int((display_links["Link type"] == "Search").sum())
+                        unique_providers = int(
+                            display_links["provider"].nunique()
+                            if "provider" in display_links.columns else 0
                         )
-                    },
-                    use_container_width=True,
-                    hide_index=True
-                )
 
-                if "provider" in links.columns:
+                        st.subheader("Provider Connections")
+                        m1, m2, m3 = st.columns(3)
+                        m1.metric("Total connections", f"{len(display_links):,}")
+                        m2.metric("Providers", f"{unique_providers:,}")
+                        m3.metric("Direct profile URLs", f"{direct_count:,}")
 
-                    provider_counts = (
-                        links.groupby("provider")
-                        .size()
-                        .reset_index(name="connections")
-                    )
+                        st.caption(
+                            "Direct profile = a recognized profile URL pattern. "
+                            "Search = a targeted web search using the player's name, "
+                            "provider and external ID; it is not presented as a confirmed profile."
+                        )
 
-                    fig = px.bar(
-                        provider_counts,
-                        x="provider",
-                        y="connections",
-                        color="provider",
-                        title=f"Provider Connections — {selected_name}"
-                    )
+                        provider_filter = st.multiselect(
+                            "Filter providers",
+                            sorted(display_links["provider"].dropna().astype(str).unique()),
+                            default=sorted(display_links["provider"].dropna().astype(str).unique()),
+                            key="player_provider_filter",
+                        )
 
-                    fig.update_layout(
-                        template="plotly_dark",
-                        paper_bgcolor="#08111f",
-                        plot_bgcolor="#08111f"
-                    )
+                        filtered_links = display_links[
+                            display_links["provider"].astype(str).isin(provider_filter)
+                        ].copy()
 
-                    st.plotly_chart(
-                        fig,
-                        use_container_width=True
-                    )
+                        st.dataframe(
+                            filtered_links,
+                            column_config={
+                                "Open profile / search": st.column_config.LinkColumn(
+                                    "Open",
+                                    help="Open the provider profile or targeted search",
+                                    display_text="Open",
+                                ),
+                            },
+                            use_container_width=True,
+                            hide_index=True,
+                        )
 
-                st.download_button(
-                    "⬇ Download Player Connections",
-                    links.to_csv(index=False),
-                    f"{selected_name}_connections.csv",
-                    "text/csv"
-                )
+                        st.download_button(
+                            "⬇ Download Player Connections CSV",
+                            filtered_links.to_csv(index=False),
+                            f"{re.sub(r'[^A-Za-z0-9_-]+', '_', selected_name)}_connections.csv",
+                            "text/csv",
+                        )
+
+                        st.markdown("---")
+                        st.subheader("Quick links by provider")
+
+                        # Compact mobile-friendly links, grouped by source.
+                        for provider_name, provider_rows in filtered_links.groupby(
+                            "provider", dropna=False, sort=True
+                        ):
+                            with st.expander(
+                                f"{provider_name} · {len(provider_rows)} connection(s)"
+                            ):
+                                for _, link_row in provider_rows.iterrows():
+                                    external_id = str(link_row.get("external_id", ""))
+                                    namespace = str(link_row.get("namespace", ""))
+                                    link_type = str(link_row.get("Link type", "Search"))
+                                    destination = str(link_row.get("Destination", "Open source"))
+                                    url = str(link_row.get("Open profile / search", ""))
+
+                                    label = f"{destination} · ID: {external_id}"
+                                    if namespace and namespace.lower() not in {"nan", "none"}:
+                                        label += f" · {namespace}"
+
+                                    st.markdown(f"**{label}**")
+                                    st.caption(link_type)
+                                    if url:
+                                        st.link_button(
+                                            f"Open {provider_name}",
+                                            url,
+                                            key=f"player_link_{selected_id}_{provider_name}_{external_id}_{namespace}",
+                                        )
+
+                        if "provider" in links.columns:
+                            provider_counts = (
+                                links.groupby("provider")
+                                .size()
+                                .reset_index(name="connections")
+                                .sort_values("connections", ascending=False)
+                            )
+
+                            st.markdown("---")
+                            st.subheader(f"Provider Connections — {selected_name}")
+                            fig = px.bar(
+                                provider_counts.sort_values("connections", ascending=True),
+                                x="connections",
+                                y="provider",
+                                orientation="h",
+                                text="connections",
+                                color="connections",
+                                color_continuous_scale="Blues",
+                            )
+                            fig.update_layout(
+                                template="plotly_dark",
+                                paper_bgcolor="#08111f",
+                                plot_bgcolor="#08111f",
+                                xaxis_title="Connections",
+                                yaxis_title="",
+                                coloraxis_showscale=False,
+                            )
+                            st.plotly_chart(fig, use_container_width=True)
+            else:
+                st.info("Enter a player's name above to inspect their provider connections.")
 
 
 # =========================================================
@@ -824,6 +982,6 @@ elif page == "🗄 Database Explorer":
 st.markdown("---")
 
 st.caption(
-    "⚽ Reep Football Data Lab v2.2 | "
+    "⚽ Reep Football Data Lab v2.3 | "
     "Football Data Intelligence"
 )

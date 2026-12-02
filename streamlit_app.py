@@ -142,9 +142,11 @@ def provider_link(provider, external_id, player_name="", namespace=""):
     """
     Return (URL, link_type, destination_label).
 
-    Only providers with a reasonably stable, recognizable profile URL get a
-    direct profile link. Other providers get a targeted search rather than a
-    guessed/broken profile URL.
+    Link types:
+      - Direct profile: recognized public player-profile URL pattern.
+      - Search: targeted search using player name, provider and external ID.
+      - API / Data Source: provider's official platform/documentation where
+        the source is primarily a data/API product and has no public profile.
     """
     raw_provider = str(provider or "").strip()
     p = normalize_provider(raw_provider)
@@ -159,16 +161,32 @@ def provider_link(provider, external_id, player_name="", namespace=""):
     )
     fbref_slug = "-".join(part.capitalize() for part in slug.split("-"))
 
-    # Search links are intentionally used when a provider's profile URL
-    # format is not sufficiently reliable or the ID namespace is ambiguous.
     query_parts = [f'"{name}"' if name else "", raw_provider, eid]
     query = " ".join(part for part in query_parts if part).strip()
     search_url = "https://www.google.com/search?q=" + quote_plus(query)
 
-    if not eid or eid.lower() in {"none", "nan", "null", "0"}:
-        return search_url, "Search", "Search provider"
+    # Providers whose Reep IDs are primarily API/data identifiers, not
+    # documented public player-profile IDs. These links lead to the official
+    # provider platform, never pretending to be an individual player profile.
+    data_sources = {
+        "api_football": ("https://www.api-football.com/", "API-Football platform"),
+        "opta": ("https://www.statsperform.com/opta/", "Opta data platform"),
+        "statsbomb": ("https://statsbomb.com/", "StatsBomb data platform"),
+        "second_spectrum": ("https://www.secondspectrum.com/", "Second Spectrum platform"),
+        "skillcorner": ("https://skillcorner.com/", "SkillCorner data platform"),
+        "sportradar": ("https://sportradar.com/", "Sportradar data platform"),
+        "sportmonks": ("https://www.sportmonks.com/", "Sportmonks API platform"),
+    }
 
-    # Stable/recognizable public player profile patterns.
+    if p in data_sources:
+        url, label = data_sources[p]
+        return url, "API / Data Source", label
+
+    if not eid or eid.lower() in {"none", "nan", "null", "0"}:
+        return search_url, "Search", f"Search {raw_provider or 'provider'}"
+
+    # Public profile patterns used only where the provider's URL structure
+    # is recognizable. They are still subject to the provider's own redirects.
     if p == "transfermarkt" and ns in {"spieler", "player", ""}:
         return (
             f"https://www.transfermarkt.com/-/profil/spieler/{quote_plus(eid)}",
@@ -218,8 +236,6 @@ def provider_link(provider, external_id, player_name="", namespace=""):
             "Soccerway profile",
         )
 
-    # For all remaining providers, keep the external ID in a focused search.
-    # This avoids presenting speculative URLs as confirmed player profiles.
     return search_url, "Search", f"Search {raw_provider or 'provider'}"
 
 
@@ -241,7 +257,7 @@ def build_player_link_table(connections, player_name):
         link_types.append(link_type)
         destinations.append(destination)
 
-    result["Open profile / search"] = urls
+    result["Open destination"] = urls
     result["Link type"] = link_types
     result["Destination"] = destinations
 
@@ -251,7 +267,7 @@ def build_player_link_table(connections, player_name):
         "external_id",
         "Link type",
         "Destination",
-        "Open profile / search",
+        "Open destination",
     ]
     ordered = [column for column in preferred if column in result.columns]
     ordered += [column for column in result.columns if column not in ordered]
@@ -276,7 +292,7 @@ page = st.sidebar.radio(
 )
 
 st.sidebar.markdown("---")
-st.sidebar.caption("Reep Football Data Lab v2.3")
+st.sidebar.caption("Reep Football Data Lab v2.4")
 
 
 # =========================================================
@@ -670,7 +686,7 @@ elif page == "👤 Player Explorer":
     st.title("👤 Player Identity Explorer")
     st.caption(
         "Find a player, inspect every Reep-linked provider ID, "
-        "and open the matching profile or a targeted provider search."
+        "and distinguish direct profiles, targeted searches and API/data platforms."
     )
 
     if not table_exists("entities"):
@@ -758,21 +774,23 @@ elif page == "👤 Player Explorer":
 
                         direct_count = int((display_links["Link type"] == "Direct profile").sum())
                         search_count = int((display_links["Link type"] == "Search").sum())
+                        data_count = int((display_links["Link type"] == "API / Data Source").sum())
                         unique_providers = int(
                             display_links["provider"].nunique()
                             if "provider" in display_links.columns else 0
                         )
 
                         st.subheader("Provider Connections")
-                        m1, m2, m3 = st.columns(3)
+                        m1, m2, m3, m4 = st.columns(4)
                         m1.metric("Total connections", f"{len(display_links):,}")
                         m2.metric("Providers", f"{unique_providers:,}")
-                        m3.metric("Direct profile URLs", f"{direct_count:,}")
+                        m3.metric("Direct profiles", f"{direct_count:,}")
+                        m4.metric("API / Data Sources", f"{data_count:,}")
 
                         st.caption(
-                            "Direct profile = a recognized profile URL pattern. "
-                            "Search = a targeted web search using the player's name, "
-                            "provider and external ID; it is not presented as a confirmed profile."
+                            "Direct profile = recognized player-profile URL pattern. "
+                            "Search = targeted web search, not a confirmed profile. "
+                            "API / Data Source = official provider platform; it is not an individual player profile."
                         )
 
                         provider_filter = st.multiselect(
@@ -786,10 +804,32 @@ elif page == "👤 Player Explorer":
                             display_links["provider"].astype(str).isin(provider_filter)
                         ].copy()
 
+                        link_type_options = [
+                            value for value in
+                            ["Direct profile", "Search", "API / Data Source"]
+                            if value in filtered_links["Link type"].astype(str).unique()
+                        ]
+                        selected_link_types = st.multiselect(
+                            "Filter link type",
+                            link_type_options,
+                            default=link_type_options,
+                            key="player_link_type_filter",
+                        )
+                        filtered_links = filtered_links[
+                            filtered_links["Link type"].isin(selected_link_types)
+                        ].copy()
+
+                        with st.expander("ℹ️ What do the link types mean?", expanded=False):
+                            st.markdown(
+                                "- **Direct profile:** opens a player profile using a recognized URL pattern.\\n"
+                                "- **Search:** opens a targeted web search using the player name, provider and external ID.\\n"
+                                "- **API / Data Source:** opens the provider's official platform, not an individual player profile."
+                            )
+
                         st.dataframe(
                             filtered_links,
                             column_config={
-                                "Open profile / search": st.column_config.LinkColumn(
+                                "Open destination": st.column_config.LinkColumn(
                                     "Open",
                                     help="Open the provider profile or targeted search",
                                     display_text="Open",
@@ -821,7 +861,7 @@ elif page == "👤 Player Explorer":
                                     namespace = str(link_row.get("namespace", ""))
                                     link_type = str(link_row.get("Link type", "Search"))
                                     destination = str(link_row.get("Destination", "Open source"))
-                                    url = str(link_row.get("Open profile / search", ""))
+                                    url = str(link_row.get("Open destination", ""))
 
                                     label = f"{destination} · ID: {external_id}"
                                     if namespace and namespace.lower() not in {"nan", "none"}:
@@ -830,8 +870,13 @@ elif page == "👤 Player Explorer":
                                     st.markdown(f"**{label}**")
                                     st.caption(link_type)
                                     if url:
+                                        button_label = (
+                                            f"Open {provider_name} platform"
+                                            if link_type == "API / Data Source"
+                                            else f"Open {provider_name}"
+                                        )
                                         st.link_button(
-                                            f"Open {provider_name}",
+                                            button_label,
                                             url,
                                             key=f"player_link_{selected_id}_{provider_name}_{external_id}_{namespace}",
                                         )
@@ -982,6 +1027,6 @@ elif page == "🗄 Database Explorer":
 st.markdown("---")
 
 st.caption(
-    "⚽ Reep Football Data Lab v2.3 | "
+    "⚽ Reep Football Data Lab v2.4 | "
     "Football Data Intelligence"
 )

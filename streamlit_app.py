@@ -1,4 +1,6 @@
 import os
+import re
+import unicodedata
 import urllib.request
 from urllib.parse import quote_plus
 import duckdb

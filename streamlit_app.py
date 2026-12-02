@@ -545,8 +545,7 @@ elif page == "📊 Player Statistics":
             "API key", value=saved_key, type="password",
             placeholder="Paste your API-Football key", key="v26_api_key"
         )
-        st.caption("Your dashboard previously showed a Free plan allowance of 100 requests/day. "
-                   "Each selected competition and season can use one request per player.")
+        st.caption("API usage depends on your API-Football plan. Each selected competition and season can trigger a separate request for each player search; selecting multiple leagues and seasons increases usage.")
 
     if "v26_api_key" not in st.session_state:
         st.session_state["v26_api_key"] = saved_key if 'saved_key' in locals() else ""
@@ -554,8 +553,8 @@ elif page == "📊 Player Statistics":
     col1, col2 = st.columns(2)
     with col1:
         selected_seasons = st.multiselect(
-            "Seasons to analyse", SEASONS, default=[2024],
-            help="Choose multiple seasons to compare a player's performance over time."
+            "Seasons to analyse", SEASONS, default=[2026],
+            help="Choose multiple seasons to compare a player's performance over time. 2026 represents the 2026/27 season where supported by API-Football."
         )
     with col2:
         selected_competitions = st.multiselect(

@@ -2,6 +2,8 @@ import os
 import re
 import unicodedata
 import urllib.request
+import urllib.error
+import json
 from urllib.parse import quote_plus
 import duckdb
 import pandas as pd
@@ -286,13 +288,14 @@ page = st.sidebar.radio(
         "🏠 Dashboard",
         "🔗 Provider Analysis",
         "👤 Player Explorer",
+        "📊 Player Statistics",
         "🗂 Entity Explorer",
         "🗄 Database Explorer",
     ]
 )
 
 st.sidebar.markdown("---")
-st.sidebar.caption("Reep Football Data Lab v2.4")
+st.sidebar.caption("Reep Football Data Lab v2.5")
 
 
 # =========================================================
@@ -914,6 +917,235 @@ elif page == "👤 Player Explorer":
 
 
 # =========================================================
+# PLAYER STATISTICS — API-FOOTBALL
+# =========================================================
+
+elif page == "📊 Player Statistics":
+
+    st.title("📊 Player Statistics")
+    st.caption(
+        "Search a player and inspect season performance across selected competitions. "
+        "Statistics are retrieved from API-Football, separately from Reep identity links."
+    )
+
+    COMPETITIONS = {
+        "Premier League": 39,
+        "La Liga": 140,
+        "Serie A": 135,
+        "Bundesliga": 78,
+        "Ligue 1": 61,
+        "Champions League": 2,
+        "Europa League": 3,
+    }
+
+    with st.expander("🔑 API-Football connection", expanded=True):
+        st.markdown(
+            "Create a free API key at [API-Football](https://www.api-football.com/). "
+            "Your key is used only for requests from this app. Do not paste it into GitHub code."
+        )
+        secret_key = ""
+        try:
+            secret_key = st.secrets.get("API_FOOTBALL_KEY", "")
+        except Exception:
+            secret_key = ""
+        api_key = st.text_input(
+            "API key",
+            value=secret_key,
+            type="password",
+            placeholder="Paste your API-Football key",
+            key="api_football_key_input",
+        )
+        st.caption("Free plan: 100 requests per day. Searches across several leagues use one request per selected competition.")
+
+    c1, c2 = st.columns([1, 1])
+    with c1:
+        season = st.selectbox("Season", [2026, 2025, 2024, 2023, 2022], index=0)
+    with c2:
+        selected_competitions = st.multiselect(
+            "Competitions",
+            list(COMPETITIONS.keys()) + ["Other leagues (global search)"],
+            default=list(COMPETITIONS.keys()),
+        )
+
+    player_query = st.text_input(
+        "Player name",
+        placeholder="e.g. Dušan Vlahović, Erling Haaland, Lamine Yamal",
+        key="api_player_search",
+    )
+
+    @st.cache_data(ttl=21600, show_spinner=False)
+    def api_football_search(api_token, query, selected_leagues, selected_season):
+        all_rows = []
+        errors = []
+        request_targets = []
+        for league_name in selected_leagues:
+            if league_name == "Other leagues (global search)":
+                request_targets.append((league_name, None))
+            else:
+                request_targets.append((league_name, COMPETITIONS.get(league_name)))
+
+        for league_name, league_id in request_targets:
+            params = {"search": query, "season": int(selected_season)}
+            if league_id is not None:
+                params["league"] = league_id
+            query_string = "&".join(
+                f"{key}={quote_plus(str(value))}" for key, value in params.items()
+            )
+            url = "https://v3.football.api-sports.io/players?" + query_string
+            request = urllib.request.Request(
+                url,
+                headers={"x-apisports-key": api_token, "User-Agent": "Reep-Football-Data-Lab"},
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=25) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+                if payload.get("errors"):
+                    errors.append(f"{league_name}: {payload['errors']}")
+                    continue
+                for item in payload.get("response", []):
+                    player = item.get("player", {}) or {}
+                    for stat in item.get("statistics", []) or [{}]:
+                        league = stat.get("league", {}) or {}
+                        games = stat.get("games", {}) or {}
+                        goals = stat.get("goals", {}) or {}
+                        shots = stat.get("shots", {}) or {}
+                        passes = stat.get("passes", {}) or {}
+                        tackles = stat.get("tackles", {}) or {}
+                        duels = stat.get("duels", {}) or {}
+                        dribbles = stat.get("dribbles", {}) or {}
+                        fouls = stat.get("fouls", {}) or {}
+                        cards = stat.get("cards", {}) or {}
+                        row = {
+                            "player_id": player.get("id"),
+                            "Player": player.get("name"),
+                            "Age": player.get("age"),
+                            "Nationality": player.get("nationality"),
+                            "Position": games.get("position"),
+                            "Team": (stat.get("team", {}) or {}).get("name"),
+                            "Competition": league.get("name") or league_name,
+                            "Season": league.get("season") or selected_season,
+                            "Appearances": games.get("appearences"),
+                            "Minutes": games.get("minutes"),
+                            "Rating": games.get("rating"),
+                            "Goals": goals.get("total"),
+                            "Assists": goals.get("assists"),
+                            "Shots": shots.get("total"),
+                            "Shots on target": shots.get("on"),
+                            "Key passes": passes.get("key"),
+                            "Pass accuracy": passes.get("accuracy"),
+                            "Tackles": tackles.get("total"),
+                            "Interceptions": tackles.get("interceptions"),
+                            "Duels won": duels.get("won"),
+                            "Dribbles successful": dribbles.get("success"),
+                            "Fouls committed": fouls.get("committed"),
+                            "Yellow cards": cards.get("yellow"),
+                            "Red cards": cards.get("red"),
+                            "API competition query": league_name,
+                        }
+                        all_rows.append(row)
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="replace")[:250]
+                errors.append(f"{league_name}: HTTP {exc.code} — {detail}")
+            except Exception as exc:
+                errors.append(f"{league_name}: {type(exc).__name__}: {exc}")
+        return all_rows, errors
+
+    if st.button("🔎 Search player statistics", type="primary", disabled=not (api_key and player_query.strip() and selected_competitions)):
+        with st.spinner("Searching selected competitions..."):
+            rows, errors = api_football_search(
+                api_key.strip(), player_query.strip(), selected_competitions, season
+            )
+        st.session_state["api_player_rows"] = rows
+        st.session_state["api_player_errors"] = errors
+        st.session_state["api_player_query_done"] = player_query.strip()
+
+    if not api_key:
+        st.info("Enter your API-Football key to activate player-statistics search. The existing Reep pages continue to work without it.")
+
+    rows = st.session_state.get("api_player_rows", [])
+    errors = st.session_state.get("api_player_errors", [])
+
+    if errors:
+        with st.expander(f"⚠️ Source messages ({len(errors)})", expanded=True):
+            for message in errors:
+                st.write(message)
+
+    if rows:
+        stats_df = pd.DataFrame(rows)
+        stats_df = stats_df.drop_duplicates(
+            subset=["player_id", "Competition", "Team", "Season"], keep="first"
+        )
+        st.success(f"Found {len(stats_df):,} player/competition record(s) for “{st.session_state.get('api_player_query_done', '')}”.")
+
+        player_labels = stats_df.apply(
+            lambda row: f"{row['Player']} · {row['Team']} · {row['Competition']} · ID {row['player_id']}",
+            axis=1,
+        ).tolist()
+        selected_label = st.selectbox("Select player record", player_labels)
+        selected_index = player_labels.index(selected_label)
+        selected = stats_df.iloc[selected_index]
+
+        st.markdown("---")
+        st.header(str(selected["Player"]))
+        st.caption(
+            f"{selected.get('Team', '—')}  |  {selected.get('Competition', '—')}  |  "
+            f"{selected.get('Position', '—')}  |  Season {selected.get('Season', season)}"
+        )
+
+        metric_columns = st.columns(4)
+        metric_values = [
+            ("Appearances", selected.get("Appearances")),
+            ("Minutes", selected.get("Minutes")),
+            ("Goals", selected.get("Goals")),
+            ("Assists", selected.get("Assists")),
+        ]
+        for column, (label, value) in zip(metric_columns, metric_values):
+            column.metric(label, "—" if pd.isna(value) else str(value))
+
+        metric_columns2 = st.columns(4)
+        for column, (label, value) in zip(metric_columns2, [
+            ("Average rating", selected.get("Rating")),
+            ("Shots on target", selected.get("Shots on target")),
+            ("Key passes", selected.get("Key passes")),
+            ("Pass accuracy", selected.get("Pass accuracy")),
+        ]):
+            column.metric(label, "—" if pd.isna(value) else str(value))
+
+        st.subheader("Season statistics")
+        selected_stats = pd.DataFrame([selected.drop(labels=["API competition query"])])
+        st.dataframe(selected_stats, use_container_width=True, hide_index=True)
+
+        if len(stats_df) > 1:
+            st.subheader("Player records across competitions")
+            display_cols = [
+                "Player", "Team", "Competition", "Position", "Appearances",
+                "Minutes", "Rating", "Goals", "Assists", "Shots on target",
+                "Key passes", "Pass accuracy", "Tackles", "Interceptions",
+            ]
+            display_cols = [col for col in display_cols if col in stats_df.columns]
+            st.dataframe(stats_df[display_cols], use_container_width=True, hide_index=True)
+            if "Competition" in stats_df.columns:
+                chart_df = stats_df.dropna(subset=["Competition"]).copy()
+                if not chart_df.empty:
+                    fig = px.bar(
+                        chart_df, x="Competition", y="Goals", color="Team",
+                        title="Goals by competition", text_auto=True,
+                    )
+                    fig.update_layout(template="plotly_dark", paper_bgcolor="#08111f", plot_bgcolor="#08111f")
+                    st.plotly_chart(fig, use_container_width=True)
+
+        st.download_button(
+            "⬇ Download player statistics CSV",
+            stats_df.to_csv(index=False),
+            f"player_statistics_{re.sub(r'[^A-Za-z0-9_-]+', '_', str(selected['Player']))}.csv",
+            "text/csv",
+        )
+        st.caption("Source: API-Football. Blank values mean the provider did not return that statistic; they are not zero.")
+    elif st.session_state.get("api_player_query_done") and not errors:
+        st.warning("No records found. Try a shorter spelling, another season, or a different competition selection.")
+
+
+# =========================================================
 # ENTITY EXPLORER
 # =========================================================
 
@@ -1027,6 +1259,6 @@ elif page == "🗄 Database Explorer":
 st.markdown("---")
 
 st.caption(
-    "⚽ Reep Football Data Lab v2.4 | "
+    "⚽ Reep Football Data Lab v2.5 | "
     "Football Data Intelligence"
 )

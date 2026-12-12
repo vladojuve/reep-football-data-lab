@@ -6,6 +6,7 @@ import sqlite3
 import tempfile
 import os
 import re
+import json
 from io import BytesIO
 from urllib.parse import urlparse
 
@@ -232,7 +233,12 @@ def load_data(content, file_type):
 
     if file_type == ".json":
 
-        data = pd.read_json(BytesIO(content))
+        try:
+            data = pd.read_json(BytesIO(content))
+
+        except ValueError:
+            # Fallback for newline-delimited JSON files.
+            data = pd.read_json(BytesIO(content), lines=True)
 
         if isinstance(data, pd.DataFrame):
             return data
@@ -346,6 +352,82 @@ def make_simple_map(df, id_column, name_column):
 
 
 # =========================================================
+# CLEAN NESTED JSON VALUES
+# =========================================================
+
+def extract_display_value(value):
+    """
+    Convert nested JSON objects such as
+    {"id": 16, "name": "Left Midfield"} into readable text.
+    Keep the original dataframe unchanged for the technical view.
+    """
+    if isinstance(value, dict):
+        preferred_keys = (
+            "name", "full_name", "display_name", "short_name",
+            "label", "title", "value", "description"
+        )
+
+        for key in preferred_keys:
+            if key in value and value[key] not in (None, ""):
+                return extract_display_value(value[key])
+
+        # If there is no descriptive field, do not expose a raw JSON blob.
+        if value.get("id") is not None:
+            return f"Unknown (ID {value['id']})"
+        return "—"
+
+    if isinstance(value, (list, tuple)):
+        parts = [extract_display_value(item) for item in value]
+        parts = [str(item) for item in parts if item not in (None, "", "—")]
+        return ", ".join(parts) if parts else "—"
+
+    if value is None:
+        return "—"
+
+    try:
+        if pd.isna(value):
+            return "—"
+    except (TypeError, ValueError):
+        pass
+
+    if isinstance(value, str):
+        text = value.strip()
+
+        if not text:
+            return "—"
+
+        # Some repositories store JSON objects as text inside CSV/JSON cells.
+        if text.startswith("{") or text.startswith("["):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, (dict, list)):
+                    return extract_display_value(parsed)
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+        if text.lower() in ("none", "null", "nan", "nat"):
+            return "—"
+
+        return text
+
+    return value
+
+
+def clean_nested_dataframe(df):
+    """Make every nested JSON/object cell readable."""
+    cleaned = df.copy()
+
+    for column in cleaned.columns:
+        if (
+            pd.api.types.is_object_dtype(cleaned[column])
+            or pd.api.types.is_string_dtype(cleaned[column])
+        ):
+            cleaned[column] = cleaned[column].map(extract_display_value)
+
+    return cleaned
+
+
+# =========================================================
 # AUTOMATIC RELATIONSHIPS
 # =========================================================
 
@@ -357,7 +439,7 @@ def make_readable(
     files
 ):
 
-    readable = df.copy()
+    readable = clean_nested_dataframe(df)
 
     lookup_messages = []
 

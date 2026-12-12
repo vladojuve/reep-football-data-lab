@@ -3,13 +3,16 @@ import streamlit as st
 import pandas as pd
 import requests
 import sqlite3
-import json
-import re
 import tempfile
 import os
+import re
 from io import BytesIO
-from urllib.parse import quote
-import plotly.express as px
+from urllib.parse import urlparse
+
+
+# =========================================================
+# PAGE SETTINGS
+# =========================================================
 
 st.set_page_config(
     page_title="GitHub Data Explorer",
@@ -18,38 +21,154 @@ st.set_page_config(
 )
 
 st.title("🔎 GitHub Data Explorer")
-st.caption("Universal public GitHub database explorer")
-
-MAX_FILE_SIZE = 50 * 1024 * 1024
-
-# ==========================================
-# GITHUB REPOSITORY
-# ==========================================
-
-repo_url = st.text_input(
-    "GitHub repository URL",
-    placeholder="https://github.com/owner/repository"
+st.caption(
+    "Universal public GitHub database explorer | "
+    "CSV · JSON · Parquet · SQLite | Automatic ID relationships"
 )
 
-@st.cache_data(ttl=1800, show_spinner=False)
+# Povećano sa 50 MB na 150 MB zbog velikih lookup fajlova.
+MAX_FILE_SIZE = 150 * 1024 * 1024
+
+
+# =========================================================
+# FRIENDLY COLUMN NAMES
+# =========================================================
+
+COLUMN_NAMES = {
+    "id": "ID",
+    "player_id": "Player ID",
+    "team_id": "Team ID",
+    "match_id": "Match ID",
+    "season_id": "Season ID",
+    "league_id": "League ID",
+    "country_id": "Country ID",
+    "manager_id": "Manager ID",
+    "venue_id": "Venue ID",
+    "referee_id": "Referee ID",
+
+    "name": "Name",
+    "first_name": "First Name",
+    "last_name": "Last Name",
+    "short_name": "Short Name",
+    "position": "Position",
+    "date_of_birth": "Date of Birth",
+    "nationality": "Nationality",
+    "height_cm": "Height (cm)",
+    "preferred_foot": "Preferred Foot",
+    "shirt_number": "Shirt Number",
+
+    "date": "Date",
+    "start_date": "Start Date",
+    "end_date": "End Date",
+    "created_at": "Created At",
+    "updated_at": "Updated At",
+
+    "home_score": "Home Score",
+    "away_score": "Away Score",
+    "home_team_id": "Home Team ID",
+    "away_team_id": "Away Team ID",
+
+    "minutes_played": "Minutes Played",
+    "rating": "Player Rating",
+    "goals": "Goals",
+    "assists": "Assists",
+    "shots": "Shots",
+    "shots_on_target": "Shots on Target",
+    "key_passes": "Key Passes",
+    "passes": "Total Passes",
+    "total_passes": "Total Passes",
+    "pass_accuracy": "Pass Accuracy",
+    "tackles": "Tackles",
+    "interceptions": "Interceptions",
+    "duels_won": "Duels Won",
+    "duels_lost": "Duels Lost",
+    "fouls_committed": "Fouls Committed",
+    "fouls_drawn": "Fouls Drawn",
+    "yellow_cards": "Yellow Cards",
+    "red_cards": "Red Cards",
+    "saves": "Goalkeeper Saves",
+    "goalkeeper_saves": "Goalkeeper Saves",
+    "goals_conceded": "Goals Conceded",
+
+    "home_team": "Home Team",
+    "away_team": "Away Team",
+    "current": "Current Season",
+    "year": "Year",
+    "status": "Status",
+    "code": "Code",
+    "type": "Type",
+}
+
+
+# =========================================================
+# GITHUB REPOSITORY
+# =========================================================
+
+def parse_github_url(url):
+    parsed = urlparse(url.strip())
+
+    if parsed.netloc.lower() not in [
+        "github.com",
+        "www.github.com"
+    ]:
+        raise ValueError("Please enter a valid GitHub repository URL.")
+
+    parts = [p for p in parsed.path.strip("/").split("/") if p]
+
+    if len(parts) < 2:
+        raise ValueError("URL must contain owner and repository name.")
+
+    owner = parts[0]
+    repo = parts[1].removesuffix(".git")
+
+    return owner, repo
+
+
+@st.cache_data(ttl=600, show_spinner=False)
 def get_repository_files(owner, repo):
 
-    api = f"https://api.github.com/repos/{owner}/{repo}"
-    response = requests.get(api, timeout=30)
+    api_url = f"https://api.github.com/repos/{owner}/{repo}"
+
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "GitHub-Data-Explorer"
+    }
+
+    response = requests.get(
+        api_url,
+        headers=headers,
+        timeout=30
+    )
+
     response.raise_for_status()
 
     metadata = response.json()
-    branch = metadata["default_branch"]
+    branch = metadata.get("default_branch", "main")
 
     tree_url = (
         f"https://api.github.com/repos/{owner}/{repo}"
-        f"/git/trees/{quote(branch, safe='')}?recursive=1"
+        f"/git/trees/{branch}?recursive=1"
     )
 
-    tree_response = requests.get(tree_url, timeout=60)
+    tree_response = requests.get(
+        tree_url,
+        headers=headers,
+        timeout=60
+    )
+
     tree_response.raise_for_status()
 
     tree_data = tree_response.json()
+
+    supported_extensions = (
+        ".csv",
+        ".json",
+        ".parquet",
+        ".db",
+        ".sqlite",
+        ".sqlite3"
+    )
+
     files = []
 
     for item in tree_data.get("tree", []):
@@ -57,38 +176,73 @@ def get_repository_files(owner, repo):
         if item.get("type") != "blob":
             continue
 
-        path = item["path"]
-        size = item.get("size", 0)
-        extension = path.lower().rsplit(".", 1)[-1]
+        path = item.get("path", "")
 
-        if extension in [
-            "csv", "json", "parquet", "sqlite", "db"
-        ]:
+        if path.lower().endswith(supported_extensions):
+
             files.append({
                 "path": path,
-                "size": size,
-                "type": extension
+                "size": item.get("size", 0)
             })
 
-    return metadata, branch, files, tree_data.get("truncated", False)
+    return metadata, branch, files
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
+# =========================================================
+# DOWNLOAD FILE
+# =========================================================
+
+@st.cache_data(ttl=600, show_spinner=False)
 def download_file(owner, repo, branch, path):
 
-    url = (
-        "https://raw.githubusercontent.com/"
-        f"{owner}/{repo}/{quote(branch, safe='')}/"
-        f"{quote(path, safe='/')}"
+    raw_url = (
+        f"https://raw.githubusercontent.com/"
+        f"{owner}/{repo}/{branch}/{path}"
     )
 
-    response = requests.get(url, timeout=120)
+    response = requests.get(
+        raw_url,
+        headers={"User-Agent": "GitHub-Data-Explorer"},
+        timeout=180
+    )
+
     response.raise_for_status()
 
-    if len(response.content) > MAX_FILE_SIZE:
-        raise ValueError("File exceeds the 50 MB preview limit.")
+    content = response.content
 
-    return response.content
+    if len(content) > MAX_FILE_SIZE:
+        raise ValueError(
+            f"File is larger than the {MAX_FILE_SIZE // (1024 * 1024)} MB limit."
+        )
+
+    return content
+
+
+# =========================================================
+# FILE LOADING
+# =========================================================
+
+def load_data(content, file_type):
+
+    if file_type == ".csv":
+        return pd.read_csv(
+            BytesIO(content),
+            low_memory=False
+        )
+
+    if file_type == ".json":
+
+        data = pd.read_json(BytesIO(content))
+
+        if isinstance(data, pd.DataFrame):
+            return data
+
+        return pd.DataFrame(data)
+
+    if file_type == ".parquet":
+        return pd.read_parquet(BytesIO(content))
+
+    raise ValueError("Unsupported file format.")
 
 
 def format_size(size):
@@ -96,750 +250,1163 @@ def format_size(size):
     if size < 1024:
         return f"{size} B"
 
-    if size < 1024**2:
+    if size < 1024 * 1024:
         return f"{size / 1024:.1f} KB"
 
-    return f"{size / 1024**2:.1f} MB"
+    return f"{size / (1024 * 1024):.1f} MB"
 
 
-# ==========================================
-# LOAD DATA
-# ==========================================
+# =========================================================
+# LOOKUP HELPERS
+# =========================================================
 
-def load_data(content, file_type):
+def normalize_id(value):
 
-    if file_type == "csv":
-        return pd.read_csv(
-            BytesIO(content),
-            low_memory=False
-        )
+    if pd.isna(value):
+        return None
 
-    if file_type == "json":
+    value = str(value).strip()
 
-        data = json.loads(content.decode("utf-8"))
+    if not value:
+        return None
 
-        if isinstance(data, list):
-            return pd.json_normalize(data)
+    # 11812.0 becomes 11812
+    if re.fullmatch(r"-?\d+\.0+", value):
+        value = value.split(".")[0]
 
-        if isinstance(data, dict):
-
-            for key, value in data.items():
-
-                if isinstance(value, list):
-                    return pd.json_normalize(value)
-
-            return pd.json_normalize(data)
-
-    if file_type == "parquet":
-        return pd.read_parquet(BytesIO(content))
-
-    raise ValueError("Unsupported data format.")
+    return value
 
 
-# ==========================================
-# AUTOMATIC LOOKUP TABLES
-# ==========================================
-
-@st.cache_data(ttl=1800, show_spinner=False)
-def get_lookup_table(owner, repo, branch, files, filename):
+def find_file(files, filename):
 
     matches = [
-        f for f in files
-        if f["path"].split("/")[-1].lower() == filename.lower()
+        item["path"]
+        for item in files
+        if item["path"].split("/")[-1].lower() == filename.lower()
     ]
 
     if not matches:
+        return None
+
+    # Prefer the export folder if multiple files have the same name.
+    export_matches = [
+        path for path in matches
+        if "/export/" in path.lower()
+    ]
+
+    if export_matches:
+        return export_matches[0]
+
+    return matches[0]
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def load_lookup_csv(owner, repo, branch, path, columns):
+
+    if not path:
         return pd.DataFrame()
 
-    try:
+    content = download_file(
+        owner,
+        repo,
+        branch,
+        path
+    )
 
-        content = download_file(
-            owner,
-            repo,
-            branch,
-            matches[0]["path"]
-        )
+    wanted = set(columns)
 
-        return pd.read_csv(
-            BytesIO(content),
-            low_memory=False
-        )
+    df = pd.read_csv(
+        BytesIO(content),
+        usecols=lambda col: col in wanted,
+        low_memory=False
+    )
 
-    except Exception:
-        return pd.DataFrame()
+    return df
 
 
-def make_map(table, id_col, name_col):
+def make_simple_map(df, id_column, name_column):
 
-    if table.empty:
+    if df.empty:
         return {}
 
-    if id_col not in table.columns:
+    if id_column not in df.columns or name_column not in df.columns:
         return {}
 
-    if name_col not in table.columns:
-        return {}
+    result = {}
 
-    temp = table[[id_col, name_col]].dropna(subset=[id_col])
-    temp = temp.drop_duplicates(subset=[id_col])
+    for _, row in df[[id_column, name_column]].dropna().iterrows():
 
-    return temp.set_index(id_col)[name_col].to_dict()
+        key = normalize_id(row[id_column])
+        value = str(row[name_column]).strip()
 
-
-def make_readable(df, owner, repo, branch, files):
-
-    result = df.copy()
-
-    # Load reference tables
-    players = get_lookup_table(
-        owner, repo, branch, files, "player.csv"
-    )
-
-    teams = get_lookup_table(
-        owner, repo, branch, files, "team.csv"
-    )
-
-    matches = get_lookup_table(
-        owner, repo, branch, files, "match.csv"
-    )
-
-    seasons = get_lookup_table(
-        owner, repo, branch, files, "season.csv"
-    )
-
-    leagues = get_lookup_table(
-        owner, repo, branch, files, "league.csv"
-    )
-
-    countries = get_lookup_table(
-        owner, repo, branch, files, "country.csv"
-    )
-
-    managers = get_lookup_table(
-        owner, repo, branch, files, "manager.csv"
-    )
-
-    # Build ID maps
-    player_map = make_map(players, "id", "name")
-    team_map = make_map(teams, "id", "name")
-    season_map = make_map(seasons, "id", "name")
-    league_map = make_map(leagues, "id", "name")
-    country_map = make_map(countries, "id", "name")
-    manager_map = make_map(managers, "id", "name")
-
-    # Normalize numeric/string IDs for reliable matching
-    def map_values(series, mapping):
-
-        if not mapping:
-            return pd.Series(
-                [None] * len(series),
-                index=series.index
-            )
-
-        normalized = {
-            str(k): v for k, v in mapping.items()
-        }
-
-        return series.map(
-            lambda x: normalized.get(str(x))
-            if pd.notna(x) else None
-        )
-
-    # Match descriptions
-    match_map = {}
-
-    if not matches.empty and "id" in matches.columns:
-
-        for _, row in matches.iterrows():
-
-            home_id = row.get("home_team_id")
-            away_id = row.get("away_team_id")
-
-            home = team_map.get(home_id)
-            away = team_map.get(away_id)
-
-            if home is None or away is None:
-                continue
-
-            date = row.get("date", "")
-
-            score = ""
-
-            hs = row.get("home_score")
-            aws = row.get("away_score")
-
-            if pd.notna(hs) and pd.notna(aws):
-                score = f" ({hs}-{aws})"
-
-            match_map[str(row["id"])] = (
-                f"{date} | {home} - {away}{score}"
-            )
-
-    # Player
-    if "player_id" in result.columns:
-        result["Player name"] = map_values(
-            result["player_id"], player_map
-        )
-
-    # Team
-    if "team_id" in result.columns:
-        result["Team name"] = map_values(
-            result["team_id"], team_map
-        )
-
-    # Home team
-    if "home_team_id" in result.columns:
-        result["Home team"] = map_values(
-            result["home_team_id"], team_map
-        )
-
-    # Away team
-    if "away_team_id" in result.columns:
-        result["Away team"] = map_values(
-            result["away_team_id"], team_map
-        )
-
-    # Match
-    if "match_id" in result.columns:
-        result["Match"] = map_values(
-            result["match_id"], match_map
-        )
-
-    # Season
-    if "season_id" in result.columns:
-        result["Season"] = map_values(
-            result["season_id"], season_map
-        )
-
-    # League through season
-    if (
-        "season_id" in result.columns
-        and not seasons.empty
-        and "league_id" in seasons.columns
-    ):
-
-        season_league_map = make_map(
-            seasons, "id", "league_id"
-        )
-
-        result["League"] = map_values(
-            result["season_id"],
-            {
-                str(k): league_map.get(v)
-                for k, v in season_league_map.items()
-            }
-        )
-
-    # Country
-    if "country_id" in result.columns:
-        result["Country"] = map_values(
-            result["country_id"], country_map
-        )
-
-    # Manager
-    if "manager_id" in result.columns:
-        result["Manager name"] = map_values(
-            result["manager_id"], manager_map
-        )
+        if key and value:
+            result[key] = value
 
     return result
 
 
-# ==========================================
-# FRIENDLY COLUMN NAMES
-# ==========================================
+# =========================================================
+# AUTOMATIC RELATIONSHIPS
+# =========================================================
 
-COLUMN_NAMES = {
+def make_readable(
+    df,
+    owner,
+    repo,
+    branch,
+    files
+):
 
-    "player_id": "Player ID",
-    "team_id": "Team ID",
-    "match_id": "Match ID",
-    "season_id": "Season ID",
-    "league_id": "League ID",
+    readable = df.copy()
 
-    "minutes_played": "Minutes played",
-    "rating": "Player rating",
+    lookup_messages = []
 
-    "goals": "Goals",
-    "assists": "Assists",
-    "shots": "Shots",
-    "shots_on_target": "Shots on target",
+    # -----------------------------------------------------
+    # PLAYER LOOKUP
+    # -----------------------------------------------------
 
-    "key_passes": "Key passes",
-    "passes": "Total passes",
-    "pass_accuracy": "Pass accuracy",
+    player_map = {}
 
-    "tackles": "Tackles",
-    "interceptions": "Interceptions",
+    if "player_id" in readable.columns:
 
-    "duels_won": "Duels won",
-    "duels_lost": "Duels lost",
+        player_path = find_file(files, "player.csv")
 
-    "yellow_cards": "Yellow cards",
-    "red_cards": "Red cards",
-
-    "saves": "Goalkeeper saves",
-    "goals_conceded": "Goals conceded",
-
-    "home_team_id": "Home team ID",
-    "away_team_id": "Away team ID",
-
-    "home_score": "Home score",
-    "away_score": "Away score",
-
-    "date": "Match date",
-    "name": "Name",
-    "position": "Position",
-    "nationality": "Nationality"
-}
-
-
-def friendly_columns(df):
-
-    return df.rename(
-        columns={
-            c: COLUMN_NAMES.get(c, c.replace("_", " ").title())
-            for c in df.columns
-        }
-    )
-
-
-# ==========================================
-# ANALYZE REPOSITORY
-# ==========================================
-
-if st.button("🔍 Analyze repository", type="primary"):
-
-    match_url = re.match(
-        r"^https?://(?:www\.)?github\.com/([^/]+)/([^/#?]+)",
-        repo_url.strip()
-    )
-
-    if not match_url:
-
-        st.error("Enter a valid GitHub repository URL.")
-        st.stop()
-
-    owner, repo = match_url.groups()
-    repo = repo.removesuffix(".git")
-
-    try:
-
-        with st.spinner("Scanning GitHub repository..."):
-
-            metadata, branch, files, truncated = (
-                get_repository_files(owner, repo)
-            )
-
-        st.session_state["repo_owner"] = owner
-        st.session_state["repo_name"] = repo
-        st.session_state["repo_branch"] = branch
-        st.session_state["repo_files"] = files
-        st.session_state["repo_metadata"] = metadata
-        st.session_state["repo_truncated"] = truncated
-
-        st.session_state.pop("loaded_data", None)
-        st.session_state.pop("loaded_path", None)
-
-    except Exception as e:
-
-        st.error(f"Repository scan failed: {e}")
-        st.stop()
-
-
-# ==========================================
-# REPOSITORY OVERVIEW
-# ==========================================
-
-if "repo_files" in st.session_state:
-
-    metadata = st.session_state["repo_metadata"]
-    files = st.session_state["repo_files"]
-
-    st.divider()
-    st.subheader(f"📁 {metadata['full_name']}")
-
-    c1, c2, c3 = st.columns(3)
-
-    c1.metric(
-        "Stars",
-        metadata.get("stargazers_count", 0)
-    )
-
-    c2.metric(
-        "Forks",
-        metadata.get("forks_count", 0)
-    )
-
-    c3.metric(
-        "Data files found",
-        len(files)
-    )
-
-    if st.session_state.get("repo_truncated"):
-
-        st.warning(
-            "GitHub truncated the repository file listing. "
-            "Some files may not be shown."
-        )
-
-    if not files:
-
-        st.warning("No supported data files found.")
-
-    else:
-
-        file_table = pd.DataFrame(files)
-
-        file_table["File size"] = (
-            file_table["size"].apply(format_size)
-        )
-
-        st.subheader("📊 Available data files")
-
-        st.dataframe(
-            file_table[
-                ["path", "type", "File size"]
-            ],
-            use_container_width=True,
-            hide_index=True
-        )
-
-        st.divider()
-        st.subheader("🗂️ Data Explorer")
-
-        selected_path = st.selectbox(
-            "Choose a data file",
-            [f["path"] for f in files]
-        )
-
-        selected_file = next(
-            f for f in files
-            if f["path"] == selected_path
-        )
-
-        # ==================================
-        # SQLITE
-        # ==================================
-
-        if selected_file["type"] in ["sqlite", "db"]:
-
-            st.info("SQLite database detected.")
-
-            if selected_file["size"] > MAX_FILE_SIZE:
-
-                st.warning("Database exceeds 50 MB preview limit.")
-
-            elif st.button("Inspect SQLite database"):
-
-                db_path = None
-
-                try:
-
-                    content = download_file(
-                        st.session_state["repo_owner"],
-                        st.session_state["repo_name"],
-                        st.session_state["repo_branch"],
-                        selected_path
-                    )
-
-                    with tempfile.NamedTemporaryFile(
-                        suffix=".db",
-                        delete=False
-                    ) as temp:
-
-                        temp.write(content)
-                        db_path = temp.name
-
-                    db = sqlite3.connect(
-                        f"file:{db_path}?mode=ro",
-                        uri=True
-                    )
-
-                    tables = pd.read_sql_query(
-                        "SELECT name FROM sqlite_master "
-                        "WHERE type='table' ORDER BY name",
-                        db
-                    )
-
-                    st.write("Database tables")
-
-                    st.dataframe(
-                        tables,
-                        use_container_width=True
-                    )
-
-                    if not tables.empty:
-
-                        table = st.selectbox(
-                            "Choose database table",
-                            tables["name"].tolist()
-                        )
-
-                        safe_table = (
-                            '"' + table.replace('"', '""') + '"'
-                        )
-
-                        count = pd.read_sql_query(
-                            f"SELECT COUNT(*) AS n FROM {safe_table}",
-                            db
-                        ).iloc[0, 0]
-
-                        st.metric("Records", f"{count:,}")
-
-                        sample = pd.read_sql_query(
-                            f"SELECT * FROM {safe_table} LIMIT 1000",
-                            db
-                        )
-
-                        st.dataframe(
-                            sample,
-                            use_container_width=True,
-                            hide_index=True
-                        )
-
-                    db.close()
-
-                except Exception as e:
-
-                    st.error(f"SQLite error: {e}")
-
-                finally:
-
-                    if db_path and os.path.exists(db_path):
-                        os.unlink(db_path)
-
-        # ==================================
-        # CSV / JSON / PARQUET
-        # ==================================
-
-        elif selected_file["size"] > MAX_FILE_SIZE:
-
-            st.warning(
-                "This file exceeds the 50 MB preview limit."
-            )
-
-        else:
+        if player_path:
 
             try:
-
-                with st.spinner("Loading selected file..."):
-
-                    content = download_file(
-                        st.session_state["repo_owner"],
-                        st.session_state["repo_name"],
-                        st.session_state["repo_branch"],
-                        selected_path
-                    )
-
-                    df = load_data(
-                        content,
-                        selected_file["type"]
-                    )
-
-                    st.session_state["loaded_data"] = df
-                    st.session_state["loaded_path"] = selected_path
-
-            except Exception as e:
-
-                st.error(f"Could not load data: {e}")
-                st.stop()
-
-            # ==================================
-            # READABLE DATA
-            # ==================================
-
-            df = st.session_state["loaded_data"]
-
-            owner = st.session_state["repo_owner"]
-            repo = st.session_state["repo_name"]
-            branch = st.session_state["repo_branch"]
-            files = st.session_state["repo_files"]
-
-            with st.spinner("Connecting IDs to names..."):
-
-                readable_df = make_readable(
-                    df,
+                player_df = load_lookup_csv(
                     owner,
                     repo,
                     branch,
-                    files
+                    player_path,
+                    ("id", "name", "first_name", "last_name")
                 )
+
+                if "name" in player_df.columns:
+                    player_map = make_simple_map(
+                        player_df,
+                        "id",
+                        "name"
+                    )
+
+                elif (
+                    "first_name" in player_df.columns
+                    and "last_name" in player_df.columns
+                ):
+                    player_df["full_name"] = (
+                        player_df["first_name"].fillna("").astype(str)
+                        + " "
+                        + player_df["last_name"].fillna("").astype(str)
+                    ).str.strip()
+
+                    player_map = make_simple_map(
+                        player_df,
+                        "id",
+                        "full_name"
+                    )
+
+                if player_map:
+                    readable["Player Name"] = (
+                        readable["player_id"]
+                        .map(lambda x: player_map.get(normalize_id(x)))
+                    )
+
+                    lookup_messages.append(
+                        f"Players connected: {len(player_map):,}"
+                    )
+
+            except Exception as e:
+                lookup_messages.append(
+                    f"Player lookup unavailable: {e}"
+                )
+
+    # -----------------------------------------------------
+    # TEAM LOOKUP
+    # -----------------------------------------------------
+
+    team_map = {}
+
+    team_path = find_file(files, "team.csv")
+
+    if team_path:
+
+        try:
+            team_df = load_lookup_csv(
+                owner,
+                repo,
+                branch,
+                team_path,
+                ("id", "name", "short_name")
+            )
+
+            if "name" in team_df.columns:
+                team_map = make_simple_map(
+                    team_df,
+                    "id",
+                    "name"
+                )
+
+            if team_map:
+                lookup_messages.append(
+                    f"Teams connected: {len(team_map):,}"
+                )
+
+        except Exception as e:
+            lookup_messages.append(
+                f"Team lookup unavailable: {e}"
+            )
+
+    if "team_id" in readable.columns and team_map:
+
+        readable["Team Name"] = (
+            readable["team_id"]
+            .map(lambda x: team_map.get(normalize_id(x)))
+        )
+
+    if "home_team_id" in readable.columns and team_map:
+
+        readable["Home Team"] = (
+            readable["home_team_id"]
+            .map(lambda x: team_map.get(normalize_id(x)))
+        )
+
+    if "away_team_id" in readable.columns and team_map:
+
+        readable["Away Team"] = (
+            readable["away_team_id"]
+            .map(lambda x: team_map.get(normalize_id(x)))
+        )
+
+    # -----------------------------------------------------
+    # MATCH LOOKUP
+    # -----------------------------------------------------
+
+    if "match_id" in readable.columns:
+
+        match_path = find_file(files, "match.csv")
+
+        if match_path:
+
+            try:
+                match_columns = (
+                    "id",
+                    "date",
+                    "home_team_id",
+                    "away_team_id",
+                    "home_score",
+                    "away_score"
+                )
+
+                match_df = load_lookup_csv(
+                    owner,
+                    repo,
+                    branch,
+                    match_path,
+                    match_columns
+                )
+
+                match_map = {}
+
+                required = {
+                    "id",
+                    "home_team_id",
+                    "away_team_id"
+                }
+
+                if required.issubset(match_df.columns):
+
+                    for row in match_df.to_dict("records"):
+
+                        match_id = normalize_id(row.get("id"))
+
+                        if not match_id:
+                            continue
+
+                        home_id = normalize_id(
+                            row.get("home_team_id")
+                        )
+
+                        away_id = normalize_id(
+                            row.get("away_team_id")
+                        )
+
+                        home_name = team_map.get(
+                            home_id,
+                            f"Team {home_id}" if home_id else "Unknown"
+                        )
+
+                        away_name = team_map.get(
+                            away_id,
+                            f"Team {away_id}" if away_id else "Unknown"
+                        )
+
+                        date_value = row.get("date")
+
+                        if pd.notna(date_value):
+                            date_text = str(date_value)[:10]
+                        else:
+                            date_text = "Date unknown"
+
+                        home_score = row.get("home_score")
+                        away_score = row.get("away_score")
+
+                        if (
+                            pd.notna(home_score)
+                            and pd.notna(away_score)
+                        ):
+                            score = (
+                                f"{int(home_score)}-{int(away_score)}"
+                            )
+                        else:
+                            score = "Score unknown"
+
+                        match_map[match_id] = (
+                            f"{date_text} | "
+                            f"{home_name} – {away_name} | "
+                            f"{score}"
+                        )
+
+                    if match_map:
+
+                        readable["Match"] = (
+                            readable["match_id"]
+                            .map(
+                                lambda x: match_map.get(
+                                    normalize_id(x)
+                                )
+                            )
+                        )
+
+                        lookup_messages.append(
+                            f"Matches connected: {len(match_map):,}"
+                        )
+
+            except Exception as e:
+                lookup_messages.append(
+                    f"Match lookup unavailable: {e}"
+                )
+
+    # -----------------------------------------------------
+    # SEASON LOOKUP
+    # -----------------------------------------------------
+
+    if "season_id" in readable.columns:
+
+        season_path = find_file(files, "season.csv")
+
+        if season_path:
+
+            try:
+                season_df = load_lookup_csv(
+                    owner,
+                    repo,
+                    branch,
+                    season_path,
+                    ("id", "name", "year", "league_id")
+                )
+
+                if "name" in season_df.columns:
+                    season_map = make_simple_map(
+                        season_df,
+                        "id",
+                        "name"
+                    )
+
+                elif "year" in season_df.columns:
+                    season_map = make_simple_map(
+                        season_df,
+                        "id",
+                        "year"
+                    )
+                else:
+                    season_map = {}
+
+                if season_map:
+                    readable["Season"] = (
+                        readable["season_id"]
+                        .map(
+                            lambda x: season_map.get(
+                                normalize_id(x)
+                            )
+                        )
+                    )
+
+                    lookup_messages.append(
+                        f"Seasons connected: {len(season_map):,}"
+                    )
+
+            except Exception as e:
+                lookup_messages.append(
+                    f"Season lookup unavailable: {e}"
+                )
+
+    # -----------------------------------------------------
+    # LEAGUE LOOKUP
+    # -----------------------------------------------------
+
+    if "league_id" in readable.columns:
+
+        league_path = find_file(files, "league.csv")
+
+        if league_path:
+
+            try:
+                league_df = load_lookup_csv(
+                    owner,
+                    repo,
+                    branch,
+                    league_path,
+                    ("id", "name")
+                )
+
+                league_map = make_simple_map(
+                    league_df,
+                    "id",
+                    "name"
+                )
+
+                if league_map:
+                    readable["League"] = (
+                        readable["league_id"]
+                        .map(
+                            lambda x: league_map.get(
+                                normalize_id(x)
+                            )
+                        )
+                    )
+
+                    lookup_messages.append(
+                        f"Leagues connected: {len(league_map):,}"
+                    )
+
+            except Exception as e:
+                lookup_messages.append(
+                    f"League lookup unavailable: {e}"
+                )
+
+    # -----------------------------------------------------
+    # COUNTRY LOOKUP
+    # -----------------------------------------------------
+
+    if "country_id" in readable.columns:
+
+        country_path = find_file(files, "country.csv")
+
+        if country_path:
+
+            try:
+                country_df = load_lookup_csv(
+                    owner,
+                    repo,
+                    branch,
+                    country_path,
+                    ("id", "name")
+                )
+
+                country_map = make_simple_map(
+                    country_df,
+                    "id",
+                    "name"
+                )
+
+                if country_map:
+                    readable["Country"] = (
+                        readable["country_id"]
+                        .map(
+                            lambda x: country_map.get(
+                                normalize_id(x)
+                            )
+                        )
+                    )
+
+            except Exception as e:
+                lookup_messages.append(
+                    f"Country lookup unavailable: {e}"
+                )
+
+    # -----------------------------------------------------
+    # MANAGER LOOKUP
+    # -----------------------------------------------------
+
+    if "manager_id" in readable.columns:
+
+        manager_path = find_file(files, "manager.csv")
+
+        if manager_path:
+
+            try:
+                manager_df = load_lookup_csv(
+                    owner,
+                    repo,
+                    branch,
+                    manager_path,
+                    ("id", "name")
+                )
+
+                manager_map = make_simple_map(
+                    manager_df,
+                    "id",
+                    "name"
+                )
+
+                if manager_map:
+                    readable["Manager"] = (
+                        readable["manager_id"]
+                        .map(
+                            lambda x: manager_map.get(
+                                normalize_id(x)
+                            )
+                        )
+                    )
+
+            except Exception:
+                pass
+
+    # -----------------------------------------------------
+    # VENUE LOOKUP
+    # -----------------------------------------------------
+
+    if "venue_id" in readable.columns:
+
+        venue_path = find_file(files, "venue.csv")
+
+        if venue_path:
+
+            try:
+                venue_df = load_lookup_csv(
+                    owner,
+                    repo,
+                    branch,
+                    venue_path,
+                    ("id", "name")
+                )
+
+                venue_map = make_simple_map(
+                    venue_df,
+                    "id",
+                    "name"
+                )
+
+                if venue_map:
+                    readable["Venue"] = (
+                        readable["venue_id"]
+                        .map(
+                            lambda x: venue_map.get(
+                                normalize_id(x)
+                            )
+                        )
+                    )
+
+            except Exception:
+                pass
+
+    # -----------------------------------------------------
+    # FRIENDLY COLUMN HEADINGS
+    # -----------------------------------------------------
+
+    renamed = {}
+
+    for column in readable.columns:
+
+        if column in COLUMN_NAMES:
+            renamed[column] = COLUMN_NAMES[column]
+
+        elif column not in [
+            "Player Name",
+            "Team Name",
+            "Home Team",
+            "Away Team",
+            "Match",
+            "Season",
+            "League",
+            "Country",
+            "Manager",
+            "Venue"
+        ]:
+            renamed[column] = column.replace("_", " ").title()
+
+    readable = readable.rename(columns=renamed)
+
+    # -----------------------------------------------------
+    # REMOVE TECHNICAL ID COLUMNS FROM READABLE VIEW
+    # Original data is preserved separately.
+    # -----------------------------------------------------
+
+    technical_columns = [
+        col for col in readable.columns
+        if (
+            col == "ID"
+            or col.endswith(" ID")
+        )
+    ]
+
+    readable = readable.drop(
+        columns=technical_columns,
+        errors="ignore"
+    )
+
+    # -----------------------------------------------------
+    # PRIORITY COLUMN ORDER
+    # -----------------------------------------------------
+
+    priority = [
+        "Player Name",
+        "Team Name",
+        "Match",
+        "Home Team",
+        "Away Team",
+        "Season",
+        "League",
+        "Country",
+        "Manager",
+        "Venue",
+        "Date",
+        "Position",
+        "Minutes Played",
+        "Player Rating",
+        "Goals",
+        "Assists",
+        "Shots",
+        "Shots on Target",
+        "Key Passes",
+        "Tackles",
+        "Interceptions",
+        "Duels Won",
+        "Duels Lost",
+        "Total Passes",
+        "Pass Accuracy"
+    ]
+
+    ordered = [
+        col for col in priority
+        if col in readable.columns
+    ]
+
+    remaining = [
+        col for col in readable.columns
+        if col not in ordered
+    ]
+
+    readable = readable[ordered + remaining]
+
+    return readable, lookup_messages
+
+
+# =========================================================
+# SESSION STATE
+# =========================================================
+
+if "repo_metadata" not in st.session_state:
+    st.session_state.repo_metadata = None
+
+if "repo_branch" not in st.session_state:
+    st.session_state.repo_branch = None
+
+if "repo_files" not in st.session_state:
+    st.session_state.repo_files = []
+
+if "repo_owner" not in st.session_state:
+    st.session_state.repo_owner = None
+
+if "repo_name" not in st.session_state:
+    st.session_state.repo_name = None
+
+if "loaded_path" not in st.session_state:
+    st.session_state.loaded_path = None
+
+if "loaded_df" not in st.session_state:
+    st.session_state.loaded_df = None
+
+if "readable_df" not in st.session_state:
+    st.session_state.readable_df = None
+
+if "lookup_messages" not in st.session_state:
+    st.session_state.lookup_messages = []
+
+
+# =========================================================
+# REPOSITORY INPUT
+# =========================================================
+
+st.subheader("GitHub repository")
+
+repo_url = st.text_input(
+    "GitHub repository URL",
+    placeholder="https://github.com/owner/repository"
+)
+
+if st.button(
+    "🔎 Analyze repository",
+    type="primary",
+    use_container_width=True
+):
+
+    try:
+
+        owner, repo = parse_github_url(repo_url)
+
+        with st.spinner("Analyzing GitHub repository..."):
+
+            metadata, branch, files = get_repository_files(
+                owner,
+                repo
+            )
+
+        st.session_state.repo_metadata = metadata
+        st.session_state.repo_branch = branch
+        st.session_state.repo_files = files
+        st.session_state.repo_owner = owner
+        st.session_state.repo_name = repo
+
+        st.session_state.loaded_path = None
+        st.session_state.loaded_df = None
+        st.session_state.readable_df = None
+        st.session_state.lookup_messages = []
+
+        st.success(
+            f"Repository analyzed successfully: {len(files)} data files found."
+        )
+
+    except Exception as e:
+        st.error(f"Repository error: {e}")
+
+
+# =========================================================
+# REPOSITORY OVERVIEW
+# =========================================================
+
+if st.session_state.repo_metadata:
+
+    metadata = st.session_state.repo_metadata
+    files = st.session_state.repo_files
+
+    st.divider()
+    st.subheader("📁 Repository overview")
+
+    col1, col2, col3 = st.columns(3)
+
+    col1.metric(
+        "Repository",
+        metadata.get("name", "Unknown")
+    )
+
+    col2.metric(
+        "Data files",
+        len(files)
+    )
+
+    col3.metric(
+        "Default branch",
+        st.session_state.repo_branch
+    )
+
+    st.caption(
+        metadata.get("description")
+        or "No repository description available."
+    )
+
+    # -----------------------------------------------------
+    # FILE LIST
+    # -----------------------------------------------------
+
+    st.divider()
+    st.subheader("📂 Choose a data file")
+
+    if files:
+
+        file_options = [
+            item["path"]
+            for item in files
+        ]
+
+        selected_path = st.selectbox(
+            "Available CSV, JSON, Parquet and SQLite files",
+            options=file_options,
+            key="selected_file_path"
+        )
+
+        selected_info = next(
+            (
+                item for item in files
+                if item["path"] == selected_path
+            ),
+            None
+        )
+
+        if selected_info:
+
+            st.caption(
+                f"File size: {format_size(selected_info['size'])}"
+            )
+
+        # -------------------------------------------------
+        # RESTORED LOAD BUTTON
+        # -------------------------------------------------
+
+        if st.button(
+            "📥 Load selected file",
+            type="primary",
+            use_container_width=True
+        ):
+
+            try:
+
+                extension = os.path.splitext(
+                    selected_path
+                )[1].lower()
+
+                with st.spinner(
+                    "Downloading and loading selected file..."
+                ):
+
+                    content = download_file(
+                        st.session_state.repo_owner,
+                        st.session_state.repo_name,
+                        st.session_state.repo_branch,
+                        selected_path
+                    )
+
+                    if extension in [
+                        ".csv",
+                        ".json",
+                        ".parquet"
+                    ]:
+
+                        df = load_data(
+                            content,
+                            extension
+                        )
+
+                        readable_df, messages = make_readable(
+                            df,
+                            st.session_state.repo_owner,
+                            st.session_state.repo_name,
+                            st.session_state.repo_branch,
+                            files
+                        )
+
+                        st.session_state.loaded_df = df
+                        st.session_state.readable_df = readable_df
+                        st.session_state.lookup_messages = messages
+                        st.session_state.loaded_path = selected_path
+
+                    elif extension in [
+                        ".db",
+                        ".sqlite",
+                        ".sqlite3"
+                    ]:
+
+                        st.session_state.loaded_df = None
+                        st.session_state.readable_df = None
+                        st.session_state.loaded_path = selected_path
+                        st.session_state.sqlite_content = content
+
+                st.success("Selected file loaded successfully.")
+
+            except Exception as e:
+                st.error(f"Could not load file: {e}")
+
+        # -------------------------------------------------
+        # SQLITE VIEW
+        # -------------------------------------------------
+
+        if (
+            st.session_state.loaded_path == selected_path
+            and selected_path.lower().endswith(
+                (".db", ".sqlite", ".sqlite3")
+            )
+        ):
+
+            st.divider()
+            st.subheader("🗄️ SQLite database")
+
+            try:
+
+                with tempfile.NamedTemporaryFile(
+                    suffix=".db",
+                    delete=False
+                ) as temp_file:
+
+                    temp_file.write(
+                        st.session_state.sqlite_content
+                    )
+
+                    temp_path = temp_file.name
+
+                connection = sqlite3.connect(
+                    f"file:{temp_path}?mode=ro",
+                    uri=True
+                )
+
+                tables = pd.read_sql_query(
+                    """
+                    SELECT name
+                    FROM sqlite_master
+                    WHERE type='table'
+                    ORDER BY name
+                    """,
+                    connection
+                )
+
+                if not tables.empty:
+
+                    table_name = st.selectbox(
+                        "Choose database table",
+                        tables["name"].tolist()
+                    )
+
+                    preview = pd.read_sql_query(
+                        f'SELECT * FROM "{table_name}" LIMIT 500',
+                        connection
+                    )
+
+                    st.write(
+                        f"Preview of table: {table_name}"
+                    )
+
+                    st.dataframe(
+                        preview,
+                        use_container_width=True,
+                        height=450
+                    )
+
+                else:
+                    st.info("No tables found in this database.")
+
+                connection.close()
+                os.unlink(temp_path)
+
+            except Exception as e:
+                st.error(f"SQLite error: {e}")
+
+        # -------------------------------------------------
+        # CSV / JSON / PARQUET VIEW
+        # -------------------------------------------------
+
+        elif (
+            st.session_state.loaded_path == selected_path
+            and st.session_state.readable_df is not None
+        ):
+
+            df = st.session_state.loaded_df
+            readable = st.session_state.readable_df
 
             st.divider()
             st.subheader("📋 Readable data")
 
-            a, b, c = st.columns(3)
+            # METRICS
 
-            a.metric("Records", f"{len(df):,}")
-            b.metric("Columns", len(df.columns))
+            m1, m2, m3 = st.columns(3)
 
-            c.metric(
+            m1.metric(
+                "Records",
+                f"{len(df):,}"
+            )
+
+            m2.metric(
+                "Original columns",
+                len(df.columns)
+            )
+
+            m3.metric(
                 "Memory",
-                format_size(
-                    int(df.memory_usage(deep=True).sum())
-                )
+                f"{df.memory_usage(deep=True).sum() / (1024 * 1024):.1f} MB"
             )
 
-            # Show connection status
-            readable_columns = [
-                "Player name",
-                "Team name",
-                "Home team",
-                "Away team",
-                "Match",
-                "Season",
-                "League",
-                "Country",
-                "Manager name"
-            ]
+            # LOOKUP STATUS
 
-            found_columns = [
-                col for col in readable_columns
-                if col in readable_df.columns
-            ]
+            if st.session_state.lookup_messages:
 
-            if found_columns:
+                with st.expander(
+                    "🔗 Connected information",
+                    expanded=True
+                ):
 
-                st.success(
-                    "Connected information: "
-                    + ", ".join(found_columns)
-                )
+                    for message in st.session_state.lookup_messages:
+                        st.write("• " + message)
 
-            # Search
-            search = st.text_input(
-                "🔎 Search readable data",
-                placeholder="Player, club, match or other information..."
+            # SEARCH
+
+            search_text = st.text_input(
+                "🔍 Search player, club, match or other information...",
+                key="data_search"
             )
 
-            display_df = readable_df.copy()
+            filtered_df = readable
 
-            if search:
+            if search_text:
 
-                mask = display_df.astype(str).apply(
-                    lambda col: col.str.contains(
-                        search,
+                mask = readable.astype(str).apply(
+                    lambda column: column.str.contains(
+                        search_text,
                         case=False,
                         na=False,
                         regex=False
                     )
                 ).any(axis=1)
 
-                display_df = display_df[mask]
+                filtered_df = readable[mask]
 
-                st.write(
-                    f"Found {len(display_df):,} matching records"
-                )
-
-            st.dataframe(
-                friendly_columns(display_df).head(1000),
-                use_container_width=True,
-                hide_index=True
+            st.caption(
+                f"Showing {len(filtered_df):,} of {len(readable):,} records"
             )
 
-            # Original technical IDs
-            with st.expander("🔧 Original technical data / IDs"):
+            # COLUMN SELECTOR
+
+            st.subheader("Choose visible columns")
+
+            all_columns = list(readable.columns)
+
+            preferred_columns = [
+                "Player Name",
+                "Team Name",
+                "Match",
+                "Season",
+                "League",
+                "Position",
+                "Minutes Played",
+                "Player Rating",
+                "Goals",
+                "Assists",
+                "Shots",
+                "Key Passes",
+                "Tackles",
+                "Interceptions",
+                "Duels Won",
+                "Total Passes",
+                "Pass Accuracy"
+            ]
+
+            default_columns = [
+                col for col in preferred_columns
+                if col in all_columns
+            ]
+
+            if not default_columns:
+                default_columns = all_columns[:12]
+
+            visible_columns = st.multiselect(
+                "Columns to display",
+                options=all_columns,
+                default=default_columns
+            )
+
+            if visible_columns:
 
                 st.dataframe(
-                    df.head(1000),
+                    filtered_df[visible_columns],
                     use_container_width=True,
+                    height=520,
                     hide_index=True
                 )
 
-            # ==================================
-            # STATISTICAL SUMMARY
-            # ==================================
+            else:
+                st.warning("Choose at least one column.")
 
-            with st.expander("📊 Statistical summary"):
+            # EXPORT READABLE DATA
 
-                numeric = df.select_dtypes(
-                    include="number"
-                )
+            st.divider()
+            st.subheader("📤 Export data")
 
-                if not numeric.empty:
+            col_a, col_b = st.columns(2)
 
-                    st.dataframe(
-                        numeric.describe().T,
-                        use_container_width=True
-                    )
+            with col_a:
 
-                else:
+                readable_csv = readable.to_csv(
+                    index=False
+                ).encode("utf-8-sig")
 
-                    st.info("No numeric columns available.")
-
-            # ==================================
-            # VISUALIZATION
-            # ==================================
-
-            numeric_columns = df.select_dtypes(
-                include="number"
-            ).columns.tolist()
-
-            if numeric_columns:
-
-                st.divider()
-                st.subheader("📈 Quick visualization")
-
-                chart_column = st.selectbox(
-                    "Choose statistic",
-                    numeric_columns
-                )
-
-                chart_data = (
-                    df[chart_column]
-                    .dropna()
-                    .value_counts()
-                    .head(30)
-                    .reset_index()
-                )
-
-                chart_data.columns = [
-                    "Value",
-                    "Records"
-                ]
-
-                fig = px.bar(
-                    chart_data,
-                    x="Value",
-                    y="Records",
-                    title=COLUMN_NAMES.get(
-                        chart_column,
-                        chart_column
-                    )
-                )
-
-                st.plotly_chart(
-                    fig,
+                st.download_button(
+                    "⬇️ Download readable CSV",
+                    data=readable_csv,
+                    file_name="readable_data.csv",
+                    mime="text/csv",
                     use_container_width=True
                 )
 
-            # ==================================
-            # EXPORT
-            # ==================================
+            with col_b:
 
-            st.download_button(
-                "⬇️ Download readable CSV",
-                readable_df.to_csv(
+                original_csv = df.to_csv(
                     index=False
-                ).encode("utf-8"),
-                file_name="readable_data_export.csv",
-                mime="text/csv"
-            )
+                ).encode("utf-8-sig")
 
-            st.download_button(
-                "⬇️ Download original CSV",
-                df.to_csv(
-                    index=False
-                ).encode("utf-8"),
-                file_name="original_data_export.csv",
-                mime="text/csv"
-            )
+                st.download_button(
+                    "⬇️ Download original CSV",
+                    data=original_csv,
+                    file_name="original_data.csv",
+                    mime="text/csv",
+                    use_container_width=True
+                )
 
+            # ORIGINAL TECHNICAL DATA
+
+            st.divider()
+
+            with st.expander(
+                "🛠️ Original technical data / IDs"
+            ):
+
+                st.caption(
+                    "This is the original data exactly as stored in the repository."
+                )
+
+                st.dataframe(
+                    df.head(500),
+                    use_container_width=True,
+                    height=450,
+                    hide_index=True
+                )
+
+                st.write("Original column names:")
+
+                st.code(
+                    ", ".join(df.columns.astype(str))
+                )
+
+            # STATISTICAL SUMMARY
+
+            with st.expander(
+                "📊 Statistical summary"
+            ):
+
+                st.write(
+                    readable.describe(include="all").T
+                )
+
+                numeric_columns = readable.select_dtypes(
+                    include="number"
+                ).columns.tolist()
+
+                if numeric_columns:
+
+                    chart_column = st.selectbox(
+                        "Choose numeric column for chart",
+                        numeric_columns
+                    )
+
+                    chart_data = (
+                        readable[chart_column]
+                        .dropna()
+                        .value_counts()
+                        .head(20)
+                    )
+
+                    st.bar_chart(chart_data)
+
+    else:
+
+        st.warning(
+            "No supported data files were found in this repository."
+        )
+
+
+# =========================================================
+# FOOTER
+# =========================================================
 
 st.divider()
 
 st.caption(
-    "GitHub Data Explorer | "
-    "CSV · JSON · Parquet · SQLite | "
+    "GitHub Data Explorer | CSV · JSON · Parquet · SQLite | "
     "Automatic ID relationships"
 )

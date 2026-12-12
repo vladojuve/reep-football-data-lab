@@ -428,6 +428,101 @@ def clean_nested_dataframe(df):
 
 
 # =========================================================
+# EVENT UUID RELATIONSHIPS
+# =========================================================
+
+def make_event_relationships_readable(readable_df, original_df):
+    """
+    Resolve UUIDs in Related Events using event IDs from the same file.
+    If a UUID cannot be resolved, show a short neutral label instead
+    of exposing a long technical identifier.
+    """
+    result = readable_df.copy()
+
+    if original_df.empty:
+        return result
+
+    # Find the event identifier column.
+    id_column = next(
+        (
+            col for col in original_df.columns
+            if str(col).strip().lower() in ("id", "event_id", "event_uuid", "uuid")
+        ),
+        None
+    )
+
+    related_columns = [
+        col for col in original_df.columns
+        if "related" in str(col).lower()
+    ]
+
+    if not related_columns:
+        return result
+
+    event_labels = {}
+
+    if id_column:
+        for _, row in original_df.iterrows():
+            event_id = extract_display_value(row.get(id_column))
+            if event_id in (None, "", "—"):
+                continue
+
+            parts = []
+
+            for candidate in ("type", "player", "team", "minute", "second", "timestamp"):
+                if candidate in original_df.columns:
+                    value = extract_display_value(row.get(candidate))
+                    if value not in (None, "", "—"):
+                        # Avoid repeating generic or empty values.
+                        parts.append(str(value))
+
+            label = " | ".join(parts[:4]) if parts else "Event"
+            event_labels[str(event_id)] = label
+
+    uuid_pattern = re.compile(
+        r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"
+        r"[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+        r"[0-9a-fA-F]{12}\b"
+    )
+
+    for column in related_columns:
+        if column not in result.columns:
+            continue
+
+        def replace_related(value):
+            if value is None or value == "—":
+                return "—"
+
+            text_value = str(value).strip()
+            if not text_value:
+                return "—"
+
+            # Decode JSON arrays/objects stored as text.
+            try:
+                parsed = json.loads(text_value)
+                if isinstance(parsed, (list, dict)):
+                    text_value = json.dumps(parsed)
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+            matches = uuid_pattern.findall(text_value)
+
+            if matches:
+                labels = []
+                for event_id in matches:
+                    label = event_labels.get(event_id)
+                    labels.append(label if label else "Related event")
+                return "; ".join(dict.fromkeys(labels))
+
+            # For non-UUID related-event values, use the normal cleaner.
+            return extract_display_value(value)
+
+        result[column] = result[column].map(replace_related)
+
+    return result
+
+
+# =========================================================
 # AUTOMATIC RELATIONSHIPS
 # =========================================================
 
@@ -440,6 +535,7 @@ def make_readable(
 ):
 
     readable = clean_nested_dataframe(df)
+    readable = make_event_relationships_readable(readable, df)
 
     lookup_messages = []
 
@@ -919,6 +1015,9 @@ def make_readable(
         if (
             col == "ID"
             or col.endswith(" ID")
+            or str(col).strip().lower() in (
+                "uuid", "event_uuid", "event_id", "related_event_ids"
+            )
         )
     ]
 
